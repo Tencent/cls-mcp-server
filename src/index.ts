@@ -21,7 +21,8 @@ export { TIMEZONE_SHANGHAI, SEARCH_TIME_TEXT_FORMAT, ISO_8601_TIME_FORMAT };
 function createMcpServer() {
   const mcpServer = new McpServer({
     name: 'cls-mcp-server',
-    version: '1.0.0',
+    // 构建时由 webpack DefinePlugin 注入 package.json 版本,回退 0.0.0 便于在未构建/测试环境识别
+    version: process.env.CLS_MCP_SERVER_VERSION || '0.0.0',
   });
 
   registerLogSearchTools(mcpServer, createClsClient);
