@@ -63,9 +63,52 @@ Tencent Cloud Log Service (CLS) MCP Server, built on the [Model Context Protocol
 | `TENCENTCLOUD_SECRET_ID` | Yes | - | Tencent Cloud API SecretId |
 | `TENCENTCLOUD_SECRET_KEY` | Yes | - | Tencent Cloud API SecretKey |
 | `TENCENTCLOUD_API_BASE_HOST` | No | `tencentcloudapi.com` | Tencent Cloud API base host. Use `internal.tencentcloudapi.com` in VPC intranet environments |
+| `MCP_AUTH_TOKEN` | No | - | Bearer token for `http` / `sse` mode. When set, every request (except `/health`) must send `Authorization: Bearer <token>`. **This is a minimum safeguard only — see [Security](#security).** |
 | `MAX_LENGTH` | No | Unlimited | Max response length, used to fit model token limits |
 | `PORT` | No | `3000` | Server port for `http` / `sse` mode |
 | `TZ` | No | System timezone | Timezone setting, e.g. `Asia/Shanghai`. Used by time conversion tools (`ConvertTimeStringToTimestamp`, `ConvertTimestampToTimeString`) |
+
+## Security
+
+> ⚠️ **Read this before exposing the server over a network.**
+
+This server runs with a **single set of Tencent Cloud credentials** (`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`). Anyone who can reach the `http` / `sse` endpoint can invoke every tool and read **all logs those credentials are allowed to access**. Authentication and network isolation are therefore the deployer's responsibility.
+
+**Security is expected to be provided by how you deploy the server.** You are responsible for ensuring the endpoint is not reachable by untrusted parties — for example by:
+
+- Deploying inside a VPC / private network and never exposing it to the public internet.
+- Placing it behind an API gateway, reverse proxy, or ingress that enforces authentication (SSO / JWT / mTLS / IP allowlist).
+- Restricting the credentials to a **least-privilege** CAM sub-account (only the CLS actions and resources actually needed).
+
+### Bearer Token (minimum safeguard)
+
+As a basic, built-in layer, the server supports an optional static Bearer token. When `MCP_AUTH_TOKEN` is set, every request except `/health` must include:
+
+```
+Authorization: Bearer <MCP_AUTH_TOKEN>
+```
+
+Unauthenticated requests receive `401 Unauthorized`. To use it, add the header in your MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "cls-mcp-server": {
+      "name": "cls-mcp-server",
+      "type": "http",
+      "isActive": true,
+      "url": "http://localhost:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_AUTH_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+> **This Bearer token only satisfies the most basic security need.** It is a single shared secret with no per-user isolation, no rotation, and no scoping. It reduces the risk of casual/unauthorized access but **does not make the service safe to expose publicly**. **Do not run this server as a public internet endpoint on the strength of the Bearer token alone** — keep it behind network and gateway controls as described above.
+
+When running in `stdio` mode, no HTTP endpoint is exposed and no token is needed; credentials are taken from the environment of the local host.
 
 ## Getting Started
 
@@ -114,6 +157,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# Optional: enable the built-in Bearer token (recommended, see Security section)
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -139,6 +184,8 @@ npx -y cls-mcp-server@latest
 }
 ```
 
+> If you enabled `MCP_AUTH_TOKEN`, add `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` to the client configuration above.
+
 ### Option 3: Self-hosted SSE Mode
 
 > **Prerequisites**: Install [Node.js](https://nodejs.org/) (LTS version recommended) and obtain Tencent Cloud [SecretId and SecretKey](https://console.cloud.tencent.com/cam/capi).
@@ -151,6 +198,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# Optional: enable the built-in Bearer token (recommended, see Security section)
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -175,6 +224,8 @@ npx -y cls-mcp-server@latest
   }
 }
 ```
+
+> If you enabled `MCP_AUTH_TOKEN`, add `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` to the SSE client configuration above — the SDK sends it on both the `GET /sse` connection and every `POST /messages`.
 
 ### Option 4: Install from Source
 
@@ -223,6 +274,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# Optional: enable the built-in Bearer token (recommended, see Security section)
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -248,6 +301,8 @@ Then configure your MCP client:
 }
 ```
 
+> If you enabled `MCP_AUTH_TOKEN`, add `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` to the client configuration.
+
 4. **SSE Mode** — Create a `.env` file in the project root:
 
 ```bash
@@ -256,6 +311,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# Optional: enable the built-in Bearer token (recommended, see Security section)
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -281,6 +338,8 @@ Then configure your MCP client:
 }
 ```
 
+> If you enabled `MCP_AUTH_TOKEN`, add `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` to the SSE client configuration — the SDK sends it on both `GET /sse` and every `POST /messages`.
+
 ### Option 5: Docker Deployment
 
 > **Prerequisites**: Install [Docker](https://docs.docker.com/get-docker/) and obtain Tencent Cloud [SecretId and SecretKey](https://console.cloud.tencent.com/cam/capi).
@@ -305,6 +364,8 @@ docker run -d -p 3000:3000 \
 ```
 
 > To run the SSE transport instead, add `-e TRANSPORT=sse` and point the client at `/sse` with `"type": "sse"`.
+
+> To enable the built-in Bearer token, add `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`. **This is a minimum safeguard — do not expose the container port publicly. See [Security](#security).**
 
 3. Configure your MCP client:
 
