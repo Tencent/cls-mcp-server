@@ -63,9 +63,52 @@
 | `TENCENTCLOUD_SECRET_ID` | 是 | - | 腾讯云 API 密钥 SecretId |
 | `TENCENTCLOUD_SECRET_KEY` | 是 | - | 腾讯云 API 密钥 SecretKey |
 | `TENCENTCLOUD_API_BASE_HOST` | 否 | `tencentcloudapi.com` | 腾讯云 API 基础域名。在腾讯云 VPC 内网环境中应配置为 `internal.tencentcloudapi.com` |
+| `MCP_AUTH_TOKEN` | 否 | - | `http` / `sse` 模式下的 Bearer Token。配置后，除 `/health` 外的所有请求都需携带 `Authorization: Bearer <token>`。**这只是最低限度的安全护栏，详见[安全说明](#安全说明)。** |
 | `MAX_LENGTH` | 否 | 不限制 | 返回内容最大长度，用于适配模型 Token 限制 |
 | `PORT` | 否 | `3000` | `http` / `sse` 模式下的服务端口 |
 | `TZ` | 否 | 系统时区 | 时区设置，如 `Asia/Shanghai`。在时间转换工具（`ConvertTimeStringToTimestamp`、`ConvertTimestampToTimeString`）中使用 |
+
+## 安全说明
+
+> ⚠️ **将本服务暴露到网络之前请务必阅读。**
+
+本服务使用**同一套**腾讯云凭据（`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`）运行。任何能够访问 `http` / `sse` 端点的人，都可以调用全部工具，并读取**该凭据有权访问的所有日志**。因此，鉴权与网络隔离是部署方（也就是你）的责任。
+
+**本项目的预期是：由部署方自行确保安全。** 你应当保证端点不会被不可信方访问，例如：
+
+- 部署在 VPC / 私有网络内，绝不暴露到公网。
+- 置于 API 网关、反向代理或 Ingress 之后，由网关层统一做鉴权（SSO / JWT / mTLS / IP 白名单）。
+- 将凭据限制为**最小权限**的 CAM 子账号（仅授予实际需要的 CLS 操作与资源）。
+
+### Bearer Token（最低安全护栏）
+
+作为内置的基础防护，服务支持可选的静态 Bearer Token。配置 `MCP_AUTH_TOKEN` 后，除 `/health` 外的所有请求都必须携带：
+
+```
+Authorization: Bearer <MCP_AUTH_TOKEN>
+```
+
+未通过鉴权的请求将返回 `401 Unauthorized`。在 MCP 客户端配置中加入对应请求头即可使用：
+
+```json
+{
+  "mcpServers": {
+    "cls-mcp-server": {
+      "name": "cls-mcp-server",
+      "type": "http",
+      "isActive": true,
+      "url": "http://localhost:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_AUTH_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+> **该 Bearer Token 仅能满足最基本的安全需求。** 它是单一共享密钥，没有用户级隔离、没有轮换、也没有细粒度授权。它能降低随意/未授权访问的风险，但**并不能让本服务可以安全地公开暴露**。**请勿仅凭 Bearer Token 就把本服务作为公网公开访问的端点** —— 仍需按上文所述，通过网络与网关层控制访问。
+
+在 `stdio` 模式下不会暴露任何 HTTP 端点，也无需 token；凭据取自本机环境变量。
 
 ## 快速开始
 
@@ -114,6 +157,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -139,6 +184,8 @@ npx -y cls-mcp-server@latest
 }
 ```
 
+> 如已启用 `MCP_AUTH_TOKEN`，请在上面的客户端配置中加入 `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }`。
+
 ### 方式三：自建 SSE 模式
 
 > **前置条件**：安装 [Node.js](https://nodejs.org/)（推荐 LTS 版本），准备腾讯云 [SecretId 和 SecretKey](https://console.cloud.tencent.com/cam/capi)。
@@ -151,6 +198,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -175,6 +224,8 @@ npx -y cls-mcp-server@latest
   }
 }
 ```
+
+> 如已启用 `MCP_AUTH_TOKEN`，请在上面的 SSE 客户端配置中加入 `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` —— SDK 会在建立 `GET /sse` 连接及每次 `POST /messages` 时都携带该请求头。
 
 ### 方式四：源码安装
 
@@ -223,6 +274,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -248,6 +301,8 @@ npm run start
 }
 ```
 
+> 如已启用 `MCP_AUTH_TOKEN`，请在客户端配置中加入 `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }`。
+
 4. **SSE 模式** — 在项目根目录创建 `.env` 文件：
 
 ```bash
@@ -256,6 +311,8 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
+# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
 ```
@@ -281,6 +338,8 @@ npm run start
 }
 ```
 
+> 如已启用 `MCP_AUTH_TOKEN`，请在 SSE 客户端配置中加入 `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` —— SDK 会在 `GET /sse` 与每次 `POST /messages` 时都携带该请求头。
+
 ### 方式五：Docker 部署
 
 > **前置条件**：安装 [Docker](https://docs.docker.com/get-docker/)，准备腾讯云 [SecretId 和 SecretKey](https://console.cloud.tencent.com/cam/capi)。
@@ -305,6 +364,8 @@ docker run -d -p 3000:3000 \
 ```
 
 > 如需使用 SSE 传输，可追加 `-e TRANSPORT=sse`，客户端以 `"type": "sse"` 指向 `/sse`。
+
+> 如需启用内置 Bearer Token，可追加 `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`。**这只是最低安全护栏，请勿将容器端口暴露到公网，详见[安全说明](#安全说明)。**
 
 3. 在 MCP 客户端中配置：
 

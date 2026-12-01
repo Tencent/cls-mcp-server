@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { timingSafeEqual } from 'node:crypto';
+
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -47,6 +49,67 @@ export function parsePort(value: string | undefined, fallback: number): number {
 }
 
 /**
+ * 从 `Authorization: Bearer <token>` 中取出 token;不匹配则返回空字符串。
+ */
+function extractBearerToken(header: string | undefined): string {
+  if (!header) return '';
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match?.[1]?.trim() ?? '';
+}
+
+/**
+ * 常量时间字符串比较,避免按字符提前返回带来的时序侧信道。
+ * 长度不同直接判否(长度本身不是秘密,泄露长度不构成有效攻击面)。
+ */
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Bearer Token 鉴权中间件。
+ *
+ * 定位:这是**最基本**的一道护栏,用于阻止未授权调用方直接使用本服务内嵌的
+ * 腾讯云凭据访问 CLS。它**不能**替代网络层防护——生产部署仍应通过内网、
+ * 网关、mTLS、IP 白名单等手段收敛暴露面(见 README「安全说明」)。
+ *
+ * 行为:
+ *  - `/health` 始终放行,供 k8s 探针/负载均衡健康检查使用。
+ *  - 未配置 `MCP_AUTH_TOKEN` 时保持放行(向后兼容),但会打印一次性 warning,
+ *    提醒部署方当前无鉴权。
+ *  - 配置后,`Authorization: Bearer <MCP_AUTH_TOKEN>` 不匹配则返回 401,
+ *    并附带 `WWW-Authenticate` 头。
+ */
+export function createAuthMiddleware(): express.RequestHandler {
+  const token = (process.env.MCP_AUTH_TOKEN || '').trim();
+  if (!token) {
+    console.warn(
+      '[MCP] MCP_AUTH_TOKEN is not set. The HTTP/SSE endpoint is NOT authenticated. ' +
+        'Do not expose it to the public internet; restrict access via network/gateway controls.',
+    );
+  }
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    // 健康检查与探针必须保持可达
+    if (req.path === '/health') return next();
+    // 未配置 token 视为不启用鉴权(向后兼容)
+    if (!token) return next();
+
+    const provided = extractBearerToken(req.header('authorization'));
+    if (provided && safeEqual(provided, token)) return next();
+
+    res.set('WWW-Authenticate', 'Bearer realm="cls-mcp-server"');
+    res.status(401).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Unauthorized: missing or invalid bearer token.' },
+      id: null,
+    });
+  };
+}
+
+/**
  * 构建 Streamable HTTP 模式下的 Express 应用,以无状态模式运行:
  * 每个 POST /mcp 请求独立创建 McpServer + Transport,请求结束即释放,
  * 无需维护会话、心跳、空闲超时等状态,天然支持水平扩容。
@@ -55,6 +118,9 @@ export function parsePort(value: string | undefined, fallback: number): number {
  */
 export function createHttpApp(): express.Application {
   const app = express();
+
+  // 全局鉴权:覆盖 /mcp 及未来新增路由;/health 在中间件内部放行
+  app.use(createAuthMiddleware());
 
   // body parser 仅挂在 /mcp 路由级,/health 不解析 body
   app.post('/mcp', express.json({ limit: '4mb' }), async (req, res) => {
@@ -151,130 +217,152 @@ export function startHttpServer(port?: number, registerSignals = true) {
   return httpServer;
 }
 
+/**
+ * 构建 SSE 模式下的 Express 应用。
+ *
+ * SSE 是有状态传输:每个 `GET /sse` 建立一个长连接并分配 session,后续
+ * `POST /messages?sessionId=...` 复用该 session。为此内置心跳保活与空闲超时清理。
+ *
+ * 不调用 listen,便于测试直接挂到随机端口。返回 `closeAllSessions` 供测试/优雅关闭时清理。
+ */
+export function createSseApp(): { app: express.Application; closeAllSessions: () => void } {
+  const app = express();
+
+  // 全局鉴权:覆盖 /sse 与 /messages;/health 在中间件内部放行
+  app.use(createAuthMiddleware());
+
+  const SESSION_IDLE_TIMEOUT = 5 * 60 * 1000; // 5 分钟无消息则视为空闲
+  const HEARTBEAT_INTERVAL = 30_000; // 30 秒心跳
+
+  interface Session {
+    transport: SSEServerTransport;
+    lastActiveAt: number;
+    heartbeat: ReturnType<typeof setInterval>;
+    idleTimer: ReturnType<typeof setTimeout>;
+  }
+  const sessions = new Map<string, Session>();
+
+  /** 关闭并清理指定 session */
+  function closeSession(sessionId: string, reason: string) {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    clearInterval(session.heartbeat);
+    clearTimeout(session.idleTimer);
+    sessions.delete(sessionId);
+    session.transport.close().catch(() => {});
+    console.log(`[MCP] Session ${reason}: ${sessionId}, remaining: ${sessions.size}`);
+  }
+
+  /** 重置空闲计时器，超时后主动断开连接 */
+  function resetIdleTimer(sessionId: string) {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    clearTimeout(session.idleTimer);
+    session.lastActiveAt = Date.now();
+    session.idleTimer = setTimeout(() => {
+      closeSession(sessionId, 'idle timeout');
+    }, SESSION_IDLE_TIMEOUT);
+  }
+
+  // SSE 连接端点
+  app.get('/sse', (req, res) => {
+    const sseTransport = new SSEServerTransport('/messages', res);
+    const server = createMcpServer();
+    const { sessionId } = sseTransport;
+
+    // 心跳保活，防止反向代理/网关因超时断开长连接
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': heartbeat\n\n');
+      } catch {
+        closeSession(sessionId, 'heartbeat write error');
+      }
+    }, HEARTBEAT_INTERVAL);
+
+    // 空闲超时计时器
+    const idleTimer = setTimeout(() => {
+      closeSession(sessionId, 'idle timeout');
+    }, SESSION_IDLE_TIMEOUT);
+
+    sessions.set(sessionId, {
+      transport: sseTransport,
+      lastActiveAt: Date.now(),
+      heartbeat,
+      idleTimer,
+    });
+
+    console.log(`[MCP] Session created: ${sessionId}, total: ${sessions.size}`);
+
+    // 连接关闭清理（客户端主动断开时触发）
+    res.on('close', () => {
+      closeSession(sessionId, 'closed by client');
+    });
+
+    server.connect(sseTransport).catch((error) => {
+      // 工厂函数(可被测试直接调用)中不调用 process.exit,避免测试进程被静默杀死;
+      // 仅记录、清理会话并结束响应,交由上层(连接已断)自然收敛。
+      console.error('[MCP] Failed to connect SSE transport:', error);
+      closeSession(sessionId, 'connect error');
+      try {
+        res.end();
+      } catch {
+        // 响应可能已关闭,忽略
+      }
+    });
+  });
+
+  // 消息端点
+  app.post('/messages', (req, res) => {
+    const sessionId = req.query.sessionId as string;
+    const session = sessions.get(sessionId);
+    if (session) {
+      // 收到消息，重置空闲计时器
+      resetIdleTimer(sessionId);
+      session.transport.handlePostMessage(req, res);
+    } else {
+      console.warn(`[MCP] Session not found: ${sessionId}, active sessions: ${sessions.size}`);
+      res.status(400).json({
+        jsonrpc: '2.0',
+        error: {
+          code: -32000,
+          message: 'Session not found. The SSE connection may have been closed. Please reconnect to /sse.',
+        },
+        id: null,
+      });
+    }
+  });
+
+  // 健康检查端点
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok', activeSessions: sessions.size });
+  });
+
+  return {
+    app,
+    closeAllSessions: () => {
+      Array.from(sessions.keys()).forEach((id) => closeSession(id, 'server shutdown'));
+      sessions.clear();
+    },
+  };
+}
+
 function main() {
   const transport = process.env.TRANSPORT;
   if (transport === 'sse') {
-    const app = express();
     const port = parsePort(process.env.PORT, 3000);
-
-    const SESSION_IDLE_TIMEOUT = 5 * 60 * 1000; // 5 分钟无消息则视为空闲
-    const HEARTBEAT_INTERVAL = 30_000; // 30 秒心跳
-
-    interface Session {
-      transport: SSEServerTransport;
-      lastActiveAt: number;
-      heartbeat: ReturnType<typeof setInterval>;
-      idleTimer: ReturnType<typeof setTimeout>;
-    }
-    const sessions = new Map<string, Session>();
-
-    /** 关闭并清理指定 session */
-    function closeSession(sessionId: string, reason: string) {
-      const session = sessions.get(sessionId);
-      if (!session) return;
-      clearInterval(session.heartbeat);
-      clearTimeout(session.idleTimer);
-      sessions.delete(sessionId);
-      session.transport.close().catch(() => {});
-      console.log(`[MCP] Session ${reason}: ${sessionId}, remaining: ${sessions.size}`);
-    }
-
-    /** 重置空闲计时器，超时后主动断开连接 */
-    function resetIdleTimer(sessionId: string) {
-      const session = sessions.get(sessionId);
-      if (!session) return;
-      clearTimeout(session.idleTimer);
-      session.lastActiveAt = Date.now();
-      session.idleTimer = setTimeout(() => {
-        closeSession(sessionId, 'idle timeout');
-      }, SESSION_IDLE_TIMEOUT);
-    }
-
-    // SSE 连接端点
-    app.get('/sse', (req, res) => {
-      const sseTransport = new SSEServerTransport('/messages', res);
-      const server = createMcpServer();
-      const { sessionId } = sseTransport;
-
-      // 心跳保活，防止反向代理/网关因超时断开长连接
-      const heartbeat = setInterval(() => {
-        try {
-          res.write(': heartbeat\n\n');
-        } catch {
-          closeSession(sessionId, 'heartbeat write error');
-        }
-      }, HEARTBEAT_INTERVAL);
-
-      // 空闲超时计时器
-      const idleTimer = setTimeout(() => {
-        closeSession(sessionId, 'idle timeout');
-      }, SESSION_IDLE_TIMEOUT);
-
-      sessions.set(sessionId, {
-        transport: sseTransport,
-        lastActiveAt: Date.now(),
-        heartbeat,
-        idleTimer,
-      });
-
-      console.log(`[MCP] Session created: ${sessionId}, total: ${sessions.size}`);
-
-      // 连接关闭清理（客户端主动断开时触发）
-      res.on('close', () => {
-        closeSession(sessionId, 'closed by client');
-      });
-
-      server.connect(sseTransport).catch((error) => {
-        closeSession(sessionId, 'connect error');
-        console.error('Fatal error in main():', error);
-        process.exit(error?.code || 1);
-      });
-    });
-
-    // 消息端点
-    app.post('/messages', (req, res) => {
-      const sessionId = req.query.sessionId as string;
-      const session = sessions.get(sessionId);
-      if (session) {
-        // 收到消息，重置空闲计时器
-        resetIdleTimer(sessionId);
-        session.transport.handlePostMessage(req, res);
-      } else {
-        console.warn(`[MCP] Session not found: ${sessionId}, active sessions: ${sessions.size}`);
-        res.status(400).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32000,
-            message: 'Session not found. The SSE connection may have been closed. Please reconnect to /sse.',
-          },
-          id: null,
-        });
-      }
-    });
-
-    // 健康检查端点
-    app.get('/health', (_req, res) => {
-      res.json({ status: 'ok', activeSessions: sessions.size });
-    });
+    const { app, closeAllSessions } = createSseApp();
 
     app.listen(port);
 
     console.log(`Started cls-mcp-server in sse transport on port ${port}.`);
 
     // 优雅关闭：主动关闭所有 SSE 连接，让客户端感知到断开并触发重连
-    const gracefulShutdown = async () => {
-      console.log(`[MCP] Shutting down, closing ${sessions.size} active sessions...`);
-      await Promise.allSettled(
-        Array.from(sessions.keys()).map((id) => {
-          closeSession(id, 'server shutdown');
-        }),
-      );
-      sessions.clear();
+    const gracefulShutdown = () => {
+      console.log('[MCP] Shutting down, closing active SSE sessions...');
+      closeAllSessions();
       process.exit(0);
     };
-    // eslint-disable-next-line @typescript-eslint/no-misused-promises
     process.on('SIGTERM', gracefulShutdown);
-    // eslint-disable-next-line @typescript-eslint/no-misused-promises
     process.on('SIGINT', gracefulShutdown);
   } else if (transport === 'http' || transport === 'streamable-http') {
     if (transport === 'streamable-http') {

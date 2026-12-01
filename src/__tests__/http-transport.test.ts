@@ -212,3 +212,225 @@ describe('HTTP transport - 资源释放', () => {
     }
   });
 });
+
+// ==================== Bearer Token 鉴权 ====================
+
+describe('HTTP transport - Bearer Token 鉴权', () => {
+  const AUTH_TOKEN = 'test-secret-token';
+  let authBaseUrl = '';
+  let stopAuthServer: () => Promise<void> = async () => {};
+  let prevToken: string | undefined;
+
+  beforeAll(async () => {
+    // 保存并注入 token,createAuthMiddleware 会在创建 app 时读取该环境变量
+    prevToken = process.env.MCP_AUTH_TOKEN;
+    process.env.MCP_AUTH_TOKEN = AUTH_TOKEN;
+    const app = createHttpApp();
+    const httpServer = app.listen(0);
+    await new Promise<void>((resolve) => httpServer.once('listening', resolve));
+    const { port } = httpServer.address() as AddressInfo;
+    authBaseUrl = `http://127.0.0.1:${port}`;
+    stopAuthServer = () =>
+      new Promise<void>((resolve) => {
+        httpServer.closeAllConnections();
+        httpServer.close(() => resolve());
+      });
+  });
+
+  afterAll(async () => {
+    await stopAuthServer();
+    // 还原环境变量,避免污染其他用例
+    if (prevToken === undefined) delete process.env.MCP_AUTH_TOKEN;
+    else process.env.MCP_AUTH_TOKEN = prevToken;
+  });
+
+  const initBody = () =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+
+  it('/health 无需 token 即可访问', async () => {
+    const res = await fetch(`${authBaseUrl}/health`);
+    expect(res.status).toBe(200);
+  });
+
+  it('无 Authorization 头访问 /mcp 返回 401', async () => {
+    const res = await fetch(`${authBaseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: initBody(),
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toContain('Bearer');
+  });
+
+  it('错误的 token 返回 401', async () => {
+    const res = await fetch(`${authBaseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: 'Bearer wrong-token',
+      },
+      body: initBody(),
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('正确的 token 返回 HTTP 200', async () => {
+    const res = await fetch(`${authBaseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${AUTH_TOKEN}`,
+      },
+      body: initBody(),
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it('未知路径同样被全局鉴权拦截(无 token 返回 401)', async () => {
+    const res = await fetch(`${authBaseUrl}/not-a-real-route`, { method: 'GET' });
+    expect(res.status).toBe(401);
+  });
+});
+
+// ==================== SSE 传输 ====================
+
+describe('SSE transport', () => {
+  let createSseApp: typeof import('../index.js')['createSseApp'];
+  let sseServer: import('node:http').Server;
+  let sseBaseUrl = '';
+  let closeAllSessions: () => void;
+
+  beforeAll(async () => {
+    const mod = await import('../index.js');
+    createSseApp = mod.createSseApp;
+    // 本 suite 验证不启用鉴权时的行为:显式清空 token,消除对其他 suite 执行顺序的依赖
+    delete process.env.MCP_AUTH_TOKEN;
+    const { app, closeAllSessions: close } = createSseApp();
+    closeAllSessions = close;
+    sseServer = app.listen(0);
+    await new Promise<void>((resolve) => sseServer.once('listening', resolve));
+    const { port } = sseServer.address() as AddressInfo;
+    sseBaseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    closeAllSessions();
+    await new Promise<void>((resolve) => {
+      sseServer.closeAllConnections();
+      sseServer.close(() => resolve());
+    });
+  });
+
+  it('GET /health 返回 ok 且包含 activeSessions', async () => {
+    const res = await fetch(`${sseBaseUrl}/health`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.status).toBe('ok');
+    expect(typeof body.activeSessions).toBe('number');
+  });
+
+  it('未知 sessionId 的 POST /messages 返回 400 + JSON-RPC envelope', async () => {
+    const res = await fetch(`${sseBaseUrl}/messages?sessionId=does-not-exist`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.jsonrpc).toBe('2.0');
+    expect(body.error?.code).toBe(-32000);
+  });
+
+  it('通过 SDK SSEClientTransport 完成 initialize + tools/list', async () => {
+    const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
+    const transport = new SSEClientTransport(new URL(`${sseBaseUrl}/sse`));
+    const client = new Client({ name: 'sse-test-client', version: '1.0.0' });
+    try {
+      await client.connect(transport);
+      const { tools } = await client.listTools();
+      expect(tools.length).toBeGreaterThan(0);
+      const names = tools.map((t) => t.name);
+      expect(names).toContain('ConvertTimeStringToTimestamp');
+    } finally {
+      await client.close().catch(() => {});
+    }
+  });
+});
+
+// ==================== SSE 传输 - Bearer Token 鉴权 ====================
+// 用真实含 /sse、/messages 路由的 createSseApp 验证鉴权,避免"打错 app"的假覆盖。
+
+describe('SSE transport - Bearer Token 鉴权', () => {
+  const AUTH_TOKEN = 'sse-secret-token';
+  let createSseApp: typeof import('../index.js')['createSseApp'];
+  let sseServer: import('node:http').Server;
+  let sseAuthBaseUrl = '';
+  let closeAllSessions: () => void;
+  let prevToken: string | undefined;
+
+  beforeAll(async () => {
+    const mod = await import('../index.js');
+    createSseApp = mod.createSseApp;
+    prevToken = process.env.MCP_AUTH_TOKEN;
+    process.env.MCP_AUTH_TOKEN = AUTH_TOKEN;
+    const { app, closeAllSessions: close } = createSseApp();
+    closeAllSessions = close;
+    sseServer = app.listen(0);
+    await new Promise<void>((resolve) => sseServer.once('listening', resolve));
+    const { port } = sseServer.address() as AddressInfo;
+    sseAuthBaseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    closeAllSessions();
+    await new Promise<void>((resolve) => {
+      sseServer.closeAllConnections();
+      sseServer.close(() => resolve());
+    });
+    if (prevToken === undefined) delete process.env.MCP_AUTH_TOKEN;
+    else process.env.MCP_AUTH_TOKEN = prevToken;
+  });
+
+  it('/health 无需 token 即可访问', async () => {
+    const res = await fetch(`${sseAuthBaseUrl}/health`);
+    expect(res.status).toBe(200);
+  });
+
+  it('无 token 访问 /sse 返回 401', async () => {
+    const res = await fetch(`${sseAuthBaseUrl}/sse`, { method: 'GET' });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toContain('Bearer');
+  });
+
+  it('无 token 访问 /messages 返回 401', async () => {
+    const res = await fetch(`${sseAuthBaseUrl}/messages?sessionId=x`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('带 token 可通过鉴权建立 SSE 连接(非 401)', { timeout: 15_000 }, async () => {
+    const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
+    // SSEClientTransport 会把 requestInit.headers 同时用于 GET /sse 与 POST /messages
+    const transport = new SSEClientTransport(new URL(`${sseAuthBaseUrl}/sse`), {
+      requestInit: { headers: { Authorization: `Bearer ${AUTH_TOKEN}` } },
+    });
+    const client = new Client({ name: 'sse-auth-client', version: '1.0.0' });
+    try {
+      await client.connect(transport);
+      const { tools } = await client.listTools();
+      expect(tools.length).toBeGreaterThan(0);
+    } finally {
+      await client.close().catch(() => {});
+    }
+  });
+});
