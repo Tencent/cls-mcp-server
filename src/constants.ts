@@ -62,7 +62,7 @@ export const SearchLogRequestSchema = {
 
 export const TIMEZONE_SHANGHAI = 'Asia/Shanghai';
 export const SEARCH_TIME_TEXT_FORMAT = 'YYYY-MM-DD HH:mm:ss.SSS';
-export const ISO_8601_TIME_FORMAT = 'YYYY-MM-DDTHH:mm:ss.sssZ';
+export const ISO_8601_TIME_FORMAT = 'YYYY-MM-DDTHH:mm:ss.SSSZ';
 
 export const SYSTEM_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 export const DEFAULT_TIME_ZONE = process.env.TZ || SYSTEM_TIME_ZONE || TIMEZONE_SHANGHAI;
