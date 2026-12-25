@@ -267,7 +267,7 @@ export function registerUtilityTools(mcpServer: McpServerInstance, createClsClie
       },
     },
     ({ timestamp, unit, timeFormat = ISO_8601_TIME_FORMAT, timeZone = DEFAULT_TIME_ZONE }) => {
-      if (!timestamp) {
+      if (timestamp === undefined) {
         timestamp = Date.now();
       } else if (unit === 'seconds') {
         timestamp = timestamp * 1000;

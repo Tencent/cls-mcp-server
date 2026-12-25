@@ -49,6 +49,15 @@ describe('ConvertTimeStringToTimestamp', () => {
     expect(ts).toBe(1704038400000);
   });
 
+  it('默认格式保留时间字符串中的秒和毫秒', async () => {
+    const timeString = '2026-01-07T02:34:53.623Z';
+    const result = await client.callTool({
+      name: 'ConvertTimeStringToTimestamp',
+      arguments: { timeString },
+    });
+    expect(parseResult(result)).toBe(Date.parse(timeString));
+  });
+
   it('unit=milliseconds，返回毫秒级时间戳', async () => {
     const result = await client.callTool({
       name: 'ConvertTimeStringToTimestamp',
@@ -130,6 +139,22 @@ describe('ConvertTimestampToTimeString', () => {
     const ts = new Date(parseResult(result) as string).getTime();
     expect(ts).toBeGreaterThanOrEqual(before - 5000);
     expect(ts).toBeLessThanOrEqual(after + 5000);
+  });
+
+  it.each(['milliseconds', 'seconds'])('unit=%s，时间戳 0 对应 Unix 纪元', async (unit) => {
+    const result = await client.callTool({
+      name: 'ConvertTimestampToTimeString',
+      arguments: { timestamp: 0, unit, timeZone: 'UTC' },
+    });
+    expect(parseResult(result)).toBe('1970-01-01T00:00:00.000+00:00');
+  });
+
+  it('默认格式输出三位毫秒并保留时区偏移', async () => {
+    const result = await client.callTool({
+      name: 'ConvertTimestampToTimeString',
+      arguments: { timestamp: Date.parse('2026-01-07T02:34:53.007Z'), timeZone: 'Asia/Shanghai' },
+    });
+    expect(parseResult(result)).toBe('2026-01-07T10:34:53.007+08:00');
   });
 
   it('unit=milliseconds，输入毫秒时间戳正确转换', async () => {
