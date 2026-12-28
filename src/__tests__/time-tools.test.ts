@@ -39,6 +39,15 @@ describe('ConvertTimeStringToTimestamp', () => {
     await serverTransport.close();
   });
 
+  it('无效日期应返回工具错误', async () => {
+    const result = await client.callTool({
+      name: 'ConvertTimeStringToTimestamp',
+      arguments: { timeString: '2025-02-29T00:00:00.000Z', timeZone: 'UTC' },
+    });
+    expect(result.isError).toBe(true);
+    expect(getRawText(result)).toContain('timeString');
+  });
+
   it('不传 unit，默认返回毫秒级时间戳', async () => {
     const result = await client.callTool({
       name: 'ConvertTimeStringToTimestamp',
@@ -127,6 +136,15 @@ describe('ConvertTimestampToTimeString', () => {
 
   afterEach(async () => {
     await serverTransport.close();
+  });
+
+  it('秒级时间戳超出可表示范围时应返回工具错误', async () => {
+    const result = await client.callTool({
+      name: 'ConvertTimestampToTimeString',
+      arguments: { timestamp: 8640000000001, unit: 'seconds', timeZone: 'UTC' },
+    });
+    expect(result.isError).toBe(true);
+    expect(getRawText(result)).toContain('timestamp');
   });
 
   it('不传 timestamp，返回当前时间', async () => {

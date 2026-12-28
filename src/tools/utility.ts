@@ -238,6 +238,9 @@ export function registerUtilityTools(mcpServer: McpServerInstance, createClsClie
         throw new Error('no timeString provided.');
       }
       const ms = moment.tz(timeString, timeFormat, timeZone).valueOf();
+      if (!Number.isFinite(ms)) {
+        return formatResponse('无效的 timeString，请检查日期和 timeFormat。', true);
+      }
       return formatResponse(unit === 'seconds' ? Math.floor(ms / 1000) : ms);
     },
   );
@@ -272,7 +275,11 @@ export function registerUtilityTools(mcpServer: McpServerInstance, createClsClie
       } else if (unit === 'seconds') {
         timestamp = timestamp * 1000;
       }
-      return formatResponse(moment(timestamp).tz(timeZone).format(timeFormat));
+      const date = moment(timestamp);
+      if (!date.isValid()) {
+        return formatResponse('timestamp 超出可表示的日期范围。', true);
+      }
+      return formatResponse(date.tz(timeZone).format(timeFormat));
     },
   );
 }
