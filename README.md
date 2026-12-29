@@ -64,13 +64,16 @@ Tencent Cloud Log Service (CLS) MCP Server, built on the [Model Context Protocol
 | `TENCENTCLOUD_SECRET_KEY` | Yes | - | Tencent Cloud API SecretKey |
 | `TENCENTCLOUD_API_BASE_HOST` | No | `tencentcloudapi.com` | Tencent Cloud API base host. Use `internal.tencentcloudapi.com` in VPC intranet environments |
 | `MCP_AUTH_TOKEN` | No | - | Bearer token for `http` / `sse` mode. When set, every request (except `/health`) must send `Authorization: Bearer <token>`. **This is a minimum safeguard only — see [Security](#security).** |
+| `MCP_ALLOWED_ORIGINS` | No | - | Comma-separated list of allowed `Origin` values for `http` / `sse` mode, e.g. `https://app.example.com`. When set, requests carrying an `Origin` header not in the list receive `403`; requests without `Origin` are unaffected. **Provided for MCP spec compliance only — not a security control, see [Security](#security).** |
 | `MAX_LENGTH` | No | Unlimited | Max response length, used to fit model token limits |
-| `PORT` | No | `3000` | Server port for `http` / `sse` mode |
+| `PORT` | No | `3000` | Server port for `http` / `sse` mode. The server listens on all network interfaces |
 | `TZ` | No | System timezone | Timezone setting, e.g. `Asia/Shanghai`. Used by time conversion tools (`ConvertTimeStringToTimestamp`, `ConvertTimestampToTimeString`) |
 
 ## Security
 
 > ⚠️ **Read this before exposing the server over a network.**
+
+**Choosing a transport:** For use on your own machine, use `stdio` mode (see [Option 1](#option-1-npx-recommended-for-local-use)) — no network port is opened. The `http` / `sse` modes are intended for **remote / server-side deployments** that other machines connect to; they listen on all network interfaces, and the server itself performs no `Host` header validation or DNS-rebinding protection.
 
 This server runs with a **single set of Tencent Cloud credentials** (`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`). Anyone who can reach the `http` / `sse` endpoint can invoke every tool and read **all logs those credentials are allowed to access**. Authentication and network isolation are therefore the deployer's responsibility.
 
@@ -97,7 +100,7 @@ Unauthenticated requests receive `401 Unauthorized`. To use it, add the header i
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp",
+      "url": "http://<SERVER_HOST>:3000/mcp",
       "headers": {
         "Authorization": "Bearer <MCP_AUTH_TOKEN>"
       }
@@ -108,11 +111,17 @@ Unauthenticated requests receive `401 Unauthorized`. To use it, add the header i
 
 > **This Bearer token only satisfies the most basic security need.** It is a single shared secret with no per-user isolation, no rotation, and no scoping. It reduces the risk of casual/unauthorized access but **does not make the service safe to expose publicly**. **Do not run this server as a public internet endpoint on the strength of the Bearer token alone** — keep it behind network and gateway controls as described above.
 
+### Origin validation (spec compliance only)
+
+The MCP Streamable HTTP specification asks servers to validate the `Origin` header. To comply, you can set `MCP_ALLOWED_ORIGINS` to a comma-separated list of allowed origins (scheme + host + port, e.g. `https://app.example.com,http://localhost:5173`). When it is set, any request whose `Origin` header is not in the list is rejected with `403`; requests without an `Origin` header (non-browser MCP clients) and `/health` are unaffected. It is disabled by default.
+
+> **This option exists only to follow the MCP specification. It is not a security control** and does not change the security requirements above: `Origin` is only meaningful for browser-originated requests and can be set freely by any other client. Authentication and network isolation remain the deployer's responsibility.
+
 When running in `stdio` mode, no HTTP endpoint is exposed and no token is needed; credentials are taken from the environment of the local host.
 
 ## Getting Started
 
-### Option 1: NPX (Recommended for Local Deployment)
+### Option 1: NPX (Recommended for Local Use)
 
 Add the following to your MCP client's `mcpServers` configuration:
 
@@ -147,6 +156,8 @@ Add the following to your MCP client's `mcpServers` configuration:
 
 > **Prerequisites**: Install [Node.js](https://nodejs.org/) (LTS version recommended) and obtain Tencent Cloud [SecretId and SecretKey](https://console.cloud.tencent.com/cam/capi).
 
+> `http` / `sse` modes are intended for remote deployment: the server listens on all network interfaces. For local use, prefer `stdio` ([Option 1](#option-1-npx-recommended-for-local-use)). Make sure the deployment follows the [Security](#security) section.
+
 This server runs Streamable HTTP in **stateless mode** — each request is independent, which makes it suitable for containerized deployments and horizontal scaling.
 
 1. Create a `.env` file in the current directory:
@@ -157,7 +168,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Optional: enable the built-in Bearer token (a basic example only, see Security section)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -169,7 +180,7 @@ TZ=Asia/Shanghai
 npx -y cls-mcp-server@latest
 ```
 
-3. Configure your MCP client:
+3. Configure your MCP client (replace `<SERVER_HOST>` with the address clients use to reach the server or its gateway):
 
 ```json
 {
@@ -178,7 +189,7 @@ npx -y cls-mcp-server@latest
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://<SERVER_HOST>:3000/mcp"
     }
   }
 }
@@ -190,6 +201,8 @@ npx -y cls-mcp-server@latest
 
 > **Prerequisites**: Install [Node.js](https://nodejs.org/) (LTS version recommended) and obtain Tencent Cloud [SecretId and SecretKey](https://console.cloud.tencent.com/cam/capi).
 
+> `http` / `sse` modes are intended for remote deployment: the server listens on all network interfaces. For local use, prefer `stdio` ([Option 1](#option-1-npx-recommended-for-local-use)). Make sure the deployment follows the [Security](#security) section.
+
 1. Create a `.env` file in the current directory:
 
 ```bash
@@ -198,7 +211,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Optional: enable the built-in Bearer token (a basic example only, see Security section)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -219,7 +232,7 @@ npx -y cls-mcp-server@latest
       "name": "cls-mcp-server",
       "type": "sse",
       "isActive": true,
-      "baseUrl": "http://localhost:3000/sse"
+      "baseUrl": "http://<SERVER_HOST>:3000/sse"
     }
   }
 }
@@ -266,7 +279,7 @@ npm run build
 
 > To deploy within a Tencent Cloud VPC, add `"TENCENTCLOUD_API_BASE_HOST": "internal.tencentcloudapi.com"` to `env`.
 
-3. **Streamable HTTP Mode** — Create a `.env` file in the project root:
+3. **Streamable HTTP Mode** (remote deployment, see [Security](#security)) — Create a `.env` file in the project root:
 
 ```bash
 TRANSPORT=http
@@ -274,7 +287,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Optional: enable the built-in Bearer token (a basic example only, see Security section)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -295,7 +308,7 @@ Then configure your MCP client:
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://<SERVER_HOST>:3000/mcp"
     }
   }
 }
@@ -303,7 +316,7 @@ Then configure your MCP client:
 
 > If you enabled `MCP_AUTH_TOKEN`, add `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }` to the client configuration.
 
-4. **SSE Mode** — Create a `.env` file in the project root:
+4. **SSE Mode** (remote deployment, see [Security](#security)) — Create a `.env` file in the project root:
 
 ```bash
 TRANSPORT=sse
@@ -311,7 +324,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Optional: enable the built-in Bearer token (a basic example only, see Security section)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -332,7 +345,7 @@ Then configure your MCP client:
       "name": "cls-mcp-server",
       "type": "sse",
       "isActive": true,
-      "baseUrl": "http://localhost:3000/sse"
+      "baseUrl": "http://<SERVER_HOST>:3000/sse"
     }
   }
 }
@@ -365,7 +378,7 @@ docker run -d -p 3000:3000 \
 
 > To run the SSE transport instead, add `-e TRANSPORT=sse` and point the client at `/sse` with `"type": "sse"`.
 
-> To enable the built-in Bearer token, add `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`. **This is a minimum safeguard — do not expose the container port publicly. See [Security](#security).**
+> To enable the built-in Bearer token, add `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`; to enable spec-level `Origin` validation, add `-e MCP_ALLOWED_ORIGINS=<ORIGINS>`. **This is a minimum safeguard — do not expose the container port publicly. See [Security](#security).**
 
 3. Configure your MCP client:
 
@@ -376,11 +389,13 @@ docker run -d -p 3000:3000 \
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://<SERVER_HOST>:3000/mcp"
     }
   }
 }
 ```
+
+> Replace `<SERVER_HOST>` with the address clients use to reach the server (or the gateway in front of it).
 
 ## License
 

@@ -130,6 +130,26 @@ describe('HTTP transport - 健康检查与 405', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { big } }),
     });
     expect(res.status).toBe(413);
+    // 兜底错误处理返回 JSON-RPC envelope,不泄露堆栈与本机路径
+    expect(res.headers.get('content-type')).toContain('application/json');
+    const text = await res.text();
+    expect(text).not.toMatch(/PayloadTooLargeError|node_modules|\bat\s/);
+    const body = JSON.parse(text);
+    expect(body.jsonrpc).toBe('2.0');
+    expect(body.error?.code).toBe(-32600);
+  });
+
+  it('POST /mcp 非法 JSON body 返回 400 + JSON-RPC Parse error', async () => {
+    const res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: '{not json',
+    });
+    expect(res.status).toBe(400);
+    const text = await res.text();
+    expect(text).not.toMatch(/SyntaxError|node_modules|\bat\s/);
+    const body = JSON.parse(text);
+    expect(body.error?.code).toBe(-32700);
   });
 });
 
@@ -432,5 +452,144 @@ describe('SSE transport - Bearer Token 鉴权', () => {
     } finally {
       await client.close().catch(() => {});
     }
+  });
+});
+
+// ==================== Origin 校验(MCP_ALLOWED_ORIGINS) ====================
+
+const originInitBody = () =>
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+  });
+
+describe('parseAllowedOrigins', () => {
+  it('未配置时为空集合', async () => {
+    const { parseAllowedOrigins } = await import('../index.js');
+    expect(parseAllowedOrigins(undefined).size).toBe(0);
+    expect(parseAllowedOrigins(' , ').size).toBe(0);
+  });
+
+  it('规范化为 URL.origin,忽略非法条目', async () => {
+    const { parseAllowedOrigins } = await import('../index.js');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const origins = parseAllowedOrigins(' https://App.Example.com/path , http://localhost:5173, not-a-url ');
+    expect([...origins]).toEqual(['https://app.example.com', 'http://localhost:5173']);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+});
+
+describe('Origin 校验 - 默认关闭', () => {
+  it('未配置 MCP_ALLOWED_ORIGINS 时任意 Origin 均放行', async () => {
+    const res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        origin: 'http://any.example',
+      },
+      body: originInitBody(),
+    });
+    expect(res.status).toBe(200);
+  });
+});
+
+describe('Origin 校验 - 配置 MCP_ALLOWED_ORIGINS', () => {
+  const ALLOWED = 'https://app.example.com';
+  let httpUrl = '';
+  let sseUrl = '';
+  let servers: import('node:http').Server[] = [];
+  let closeSseSessions: () => void = () => {};
+  let prevOrigins: string | undefined;
+
+  beforeAll(async () => {
+    const mod = await import('../index.js');
+    // 中间件在创建 app 时读取该环境变量
+    prevOrigins = process.env.MCP_ALLOWED_ORIGINS;
+    process.env.MCP_ALLOWED_ORIGINS = ALLOWED;
+
+    const httpServer = mod.createHttpApp().listen(0);
+    const sse = mod.createSseApp();
+    closeSseSessions = sse.closeAllSessions;
+    const sseServer = sse.app.listen(0);
+    servers = [httpServer, sseServer];
+    await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.once('listening', resolve))));
+    httpUrl = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
+    sseUrl = `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    closeSseSessions();
+    await Promise.all(
+      servers.map(
+        (s) =>
+          new Promise<void>((resolve) => {
+            s.closeAllConnections();
+            s.close(() => resolve());
+          }),
+      ),
+    );
+    if (prevOrigins === undefined) delete process.env.MCP_ALLOWED_ORIGINS;
+    else process.env.MCP_ALLOWED_ORIGINS = prevOrigins;
+  });
+
+  const postMcp = (headers: Record<string, string>) =>
+    fetch(`${httpUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+      body: originInitBody(),
+    });
+
+  it('白名单内的 Origin 放行', async () => {
+    expect((await postMcp({ origin: ALLOWED })).status).toBe(200);
+  });
+
+  it('不带 Origin(非浏览器客户端)放行', async () => {
+    expect((await postMcp({})).status).toBe(200);
+  });
+
+  it('不在白名单的 Origin 返回 403 + JSON-RPC envelope', async () => {
+    const res = await postMcp({ origin: 'https://evil.example' });
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    expect(body.jsonrpc).toBe('2.0');
+    expect(body.error?.code).toBe(-32000);
+  });
+
+  it('端口或协议不同视为不同 Origin', async () => {
+    expect((await postMcp({ origin: 'http://app.example.com' })).status).toBe(403);
+    expect((await postMcp({ origin: 'https://app.example.com:8443' })).status).toBe(403);
+  });
+
+  it('非法 Origin(如 "null")返回 403', async () => {
+    expect((await postMcp({ origin: 'null' })).status).toBe(403);
+  });
+
+  it('/health 不受 Origin 校验影响', async () => {
+    const res = await fetch(`${httpUrl}/health`, { headers: { origin: 'https://evil.example' } });
+    expect(res.status).toBe(200);
+  });
+
+  it('SSE: 不在白名单的 Origin 访问 /sse 与 /messages 返回 403', async () => {
+    const sse = await fetch(`${sseUrl}/sse`, { headers: { origin: 'https://evil.example' } });
+    expect(sse.status).toBe(403);
+    const msg = await fetch(`${sseUrl}/messages?sessionId=x`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(msg.status).toBe(403);
+  });
+
+  it('SSE: 白名单内的 Origin 走正常逻辑(未知 session 返回 400)', async () => {
+    const msg = await fetch(`${sseUrl}/messages?sessionId=x`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: ALLOWED },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(msg.status).toBe(400);
   });
 });
