@@ -64,13 +64,16 @@
 | `TENCENTCLOUD_SECRET_KEY` | 是 | - | 腾讯云 API 密钥 SecretKey |
 | `TENCENTCLOUD_API_BASE_HOST` | 否 | `tencentcloudapi.com` | 腾讯云 API 基础域名。在腾讯云 VPC 内网环境中应配置为 `internal.tencentcloudapi.com` |
 | `MCP_AUTH_TOKEN` | 否 | - | `http` / `sse` 模式下的 Bearer Token。配置后，除 `/health` 外的所有请求都需携带 `Authorization: Bearer <token>`。**这只是最低限度的安全护栏，详见[安全说明](#安全说明)。** |
+| `MCP_ALLOWED_ORIGINS` | 否 | - | `http` / `sse` 模式下允许的 `Origin` 列表，逗号分隔，如 `https://app.example.com`。配置后，携带不在列表中的 `Origin` 头的请求返回 `403`；不带 `Origin` 的请求不受影响。**仅为遵循 MCP 规范而提供，不是安全防护手段，详见[安全说明](#安全说明)。** |
 | `MAX_LENGTH` | 否 | 不限制 | 返回内容最大长度，用于适配模型 Token 限制 |
-| `PORT` | 否 | `3000` | `http` / `sse` 模式下的服务端口 |
+| `PORT` | 否 | `3000` | `http` / `sse` 模式下的服务端口，服务监听全部网卡 |
 | `TZ` | 否 | 系统时区 | 时区设置，如 `Asia/Shanghai`。在时间转换工具（`ConvertTimeStringToTimestamp`、`ConvertTimestampToTimeString`）中使用 |
 
 ## 安全说明
 
 > ⚠️ **将本服务暴露到网络之前请务必阅读。**
+
+**如何选择传输方式：** 在本机使用时，请使用 `stdio` 模式（见[方式一](#方式一npx-启动推荐的本机使用方式)），不会开放任何网络端口。`http` / `sse` 模式面向供其他机器访问的**远端 / 服务端部署**：服务监听全部网卡，且服务本身不做 `Host` 头校验或 DNS rebinding 防护。
 
 本服务使用**同一套**腾讯云凭据（`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`）运行。任何能够访问 `http` / `sse` 端点的人，都可以调用全部工具，并读取**该凭据有权访问的所有日志**。因此，鉴权与网络隔离是部署方（也就是你）的责任。
 
@@ -97,7 +100,7 @@ Authorization: Bearer <MCP_AUTH_TOKEN>
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp",
+      "url": "http://<SERVER_HOST>:3000/mcp",
       "headers": {
         "Authorization": "Bearer <MCP_AUTH_TOKEN>"
       }
@@ -108,11 +111,17 @@ Authorization: Bearer <MCP_AUTH_TOKEN>
 
 > **该 Bearer Token 仅能满足最基本的安全需求。** 它是单一共享密钥，没有用户级隔离、没有轮换、也没有细粒度授权。它能降低随意/未授权访问的风险，但**并不能让本服务可以安全地公开暴露**。**请勿仅凭 Bearer Token 就把本服务作为公网公开访问的端点** —— 仍需按上文所述，通过网络与网关层控制访问。
 
+### Origin 校验（仅为遵循规范）
+
+MCP Streamable HTTP 规范要求服务端校验 `Origin` 头。为符合规范，可通过 `MCP_ALLOWED_ORIGINS` 配置逗号分隔的允许来源列表（协议 + 主机 + 端口，如 `https://app.example.com,http://localhost:5173`）。配置后，`Origin` 头不在列表中的请求将返回 `403`；不带 `Origin` 头的请求（非浏览器 MCP 客户端）以及 `/health` 不受影响。默认不启用。
+
+> **该配置仅为遵循 MCP 规范而提供，不是安全防护手段**，也不改变上文的安全要求：`Origin` 只对浏览器发起的请求有意义，其他客户端可以任意设置。鉴权与网络隔离仍由部署方负责。
+
 在 `stdio` 模式下不会暴露任何 HTTP 端点，也无需 token；凭据取自本机环境变量。
 
 ## 快速开始
 
-### 方式一：NPX 启动（推荐的本地部署方式）
+### 方式一：NPX 启动（推荐的本机使用方式）
 
 在 MCP 客户端的 `mcpServers` 配置中添加：
 
@@ -147,6 +156,8 @@ Authorization: Bearer <MCP_AUTH_TOKEN>
 
 > **前置条件**：安装 [Node.js](https://nodejs.org/)（推荐 LTS 版本），准备腾讯云 [SecretId 和 SecretKey](https://console.cloud.tencent.com/cam/capi)。
 
+> `http` / `sse` 模式面向远端部署：服务监听全部网卡。本机使用请优先选择 `stdio`（[方式一](#方式一npx-启动推荐的本机使用方式)），并确保部署方式符合[安全说明](#安全说明)。
+
 本服务以**无状态模式**实现——每次请求独立创建会话、完成即释放，适合容器化与水平扩容。
 
 1. 在当前目录创建 `.env` 文件：
@@ -157,7 +168,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 可选：启用内置 Bearer Token（仅为基础示例，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -169,7 +180,7 @@ TZ=Asia/Shanghai
 npx -y cls-mcp-server@latest
 ```
 
-3. 在 MCP 客户端中配置：
+3. 在 MCP 客户端中配置（将 `<SERVER_HOST>` 替换为客户端访问服务或其网关所用的地址）：
 
 ```json
 {
@@ -178,7 +189,7 @@ npx -y cls-mcp-server@latest
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://<SERVER_HOST>:3000/mcp"
     }
   }
 }
@@ -190,6 +201,8 @@ npx -y cls-mcp-server@latest
 
 > **前置条件**：安装 [Node.js](https://nodejs.org/)（推荐 LTS 版本），准备腾讯云 [SecretId 和 SecretKey](https://console.cloud.tencent.com/cam/capi)。
 
+> `http` / `sse` 模式面向远端部署：服务监听全部网卡。本机使用请优先选择 `stdio`（[方式一](#方式一npx-启动推荐的本机使用方式)），并确保部署方式符合[安全说明](#安全说明)。
+
 1. 在当前目录创建 `.env` 文件：
 
 ```bash
@@ -198,7 +211,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 可选：启用内置 Bearer Token（仅为基础示例，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -219,7 +232,7 @@ npx -y cls-mcp-server@latest
       "name": "cls-mcp-server",
       "type": "sse",
       "isActive": true,
-      "baseUrl": "http://localhost:3000/sse"
+      "baseUrl": "http://<SERVER_HOST>:3000/sse"
     }
   }
 }
@@ -266,7 +279,7 @@ npm run build
 
 > 如在腾讯云 VPC 内网环境中部署，可在 `env` 中添加 `"TENCENTCLOUD_API_BASE_HOST": "internal.tencentcloudapi.com"`。
 
-3. **Streamable HTTP 模式** — 在项目根目录创建 `.env` 文件：
+3. **Streamable HTTP 模式**（远端部署，详见[安全说明](#安全说明)）— 在项目根目录创建 `.env` 文件：
 
 ```bash
 TRANSPORT=http
@@ -274,7 +287,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 可选：启用内置 Bearer Token（仅为基础示例，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -295,7 +308,7 @@ npm run start
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://<SERVER_HOST>:3000/mcp"
     }
   }
 }
@@ -303,7 +316,7 @@ npm run start
 
 > 如已启用 `MCP_AUTH_TOKEN`，请在客户端配置中加入 `"headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }`。
 
-4. **SSE 模式** — 在项目根目录创建 `.env` 文件：
+4. **SSE 模式**（远端部署，详见[安全说明](#安全说明)）— 在项目根目录创建 `.env` 文件：
 
 ```bash
 TRANSPORT=sse
@@ -311,7 +324,7 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 可选：启用内置 Bearer Token（仅为基础示例，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -332,7 +345,7 @@ npm run start
       "name": "cls-mcp-server",
       "type": "sse",
       "isActive": true,
-      "baseUrl": "http://localhost:3000/sse"
+      "baseUrl": "http://<SERVER_HOST>:3000/sse"
     }
   }
 }
@@ -365,7 +378,7 @@ docker run -d -p 3000:3000 \
 
 > 如需使用 SSE 传输，可追加 `-e TRANSPORT=sse`，客户端以 `"type": "sse"` 指向 `/sse`。
 
-> 如需启用内置 Bearer Token，可追加 `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`。**这只是最低安全护栏，请勿将容器端口暴露到公网，详见[安全说明](#安全说明)。**
+> 如需启用内置 Bearer Token，可追加 `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`；如需启用规范要求的 `Origin` 校验，可追加 `-e MCP_ALLOWED_ORIGINS=<ORIGINS>`。**这只是最低安全护栏，请勿将容器端口暴露到公网，详见[安全说明](#安全说明)。**
 
 3. 在 MCP 客户端中配置：
 
@@ -376,11 +389,13 @@ docker run -d -p 3000:3000 \
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://<SERVER_HOST>:3000/mcp"
     }
   }
 }
 ```
+
+> 将 `<SERVER_HOST>` 替换为客户端访问服务（或其前置网关）所用的地址。
 
 ## License
 

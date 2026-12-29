@@ -111,6 +111,107 @@ export function createAuthMiddleware(): express.RequestHandler {
 }
 
 /**
+ * 解析 `MCP_ALLOWED_ORIGINS`(逗号分隔),统一规范化为 `URL.origin` 形式便于精确比较。
+ * 无法解析的条目会被忽略并打印 warning。
+ */
+export function parseAllowedOrigins(value: string | undefined): Set<string> {
+  const origins = new Set<string>();
+  for (const raw of (value || '').split(',')) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    try {
+      origins.add(new URL(entry).origin);
+    } catch {
+      console.warn(`[MCP] Ignoring invalid MCP_ALLOWED_ORIGINS entry "${entry}".`);
+    }
+  }
+  return origins;
+}
+
+/**
+ * Origin 校验中间件。
+ *
+ * 定位:仅为满足 MCP Streamable HTTP 规范中"服务端须校验 Origin 头"的要求而提供,
+ * **不是**安全防护手段,也不改变本项目的安全模型——鉴权与网络隔离仍由部署方负责
+ * (见 README「安全说明」)。
+ *
+ * 行为:
+ *  - 未配置 `MCP_ALLOWED_ORIGINS` 时不做校验(向后兼容)。
+ *  - 配置后,请求携带 `Origin` 且不在白名单内时返回 403;未携带 `Origin`
+ *    (非浏览器客户端)放行。`/health` 始终放行。
+ */
+export function createOriginValidationMiddleware(): express.RequestHandler {
+  const allowed = parseAllowedOrigins(process.env.MCP_ALLOWED_ORIGINS);
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path === '/health') return next();
+    if (allowed.size === 0) return next();
+
+    const origin = req.header('origin');
+    if (!origin) return next();
+
+    let normalized = '';
+    try {
+      normalized = new URL(origin).origin;
+    } catch {
+      // 非法 Origin(如 "null")按不在白名单处理
+    }
+    if (normalized && allowed.has(normalized)) return next();
+
+    res.status(403).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Forbidden: Origin is not allowed.' },
+      id: null,
+    });
+  };
+}
+
+/**
+ * 兜底错误处理中间件,须挂在所有路由之后。
+ *
+ * Express 默认错误处理在非 production 环境会返回带堆栈与本机绝对路径的 HTML 页面
+ * (如 body 超限 413、JSON 解析失败 400)。这里统一改为 JSON-RPC envelope,
+ * 保留原 HTTP 状态码,且不向客户端暴露堆栈;详细错误仅记录在服务端日志。
+ */
+export function createErrorHandler(): express.ErrorRequestHandler {
+  return (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) return next(err);
+
+    const httpError = (err ?? {}) as {
+      status?: number;
+      statusCode?: number;
+      type?: string;
+      expose?: boolean;
+      message?: string;
+    };
+    const rawStatus = httpError.status ?? httpError.statusCode;
+    const status = typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+
+    let code = -32603;
+    let message = 'Internal server error';
+    if (httpError.type === 'entity.parse.failed') {
+      code = -32700;
+      message = 'Parse error: invalid JSON body.';
+    } else if (status === 413) {
+      code = -32600;
+      message = 'Request body too large.';
+    } else if (status < 500) {
+      code = -32600;
+      // http-errors 约定:expose 为 true 的 4xx message 可安全返回给客户端
+      message = httpError.expose && httpError.message ? httpError.message : 'Bad request.';
+    }
+
+    if (status >= 500) {
+      console.error('[MCP] Unhandled request error:', err);
+    } else {
+      console.warn(`[MCP] Request rejected with ${status}: ${httpError.message || message}`);
+    }
+
+    res.status(status).json({ jsonrpc: '2.0', error: { code, message }, id: null });
+  };
+}
+
+/**
  * 构建 Streamable HTTP 模式下的 Express 应用,以无状态模式运行:
  * 每个 POST /mcp 请求独立创建 McpServer + Transport,请求结束即释放,
  * 无需维护会话、心跳、空闲超时等状态,天然支持水平扩容。
@@ -120,6 +221,8 @@ export function createAuthMiddleware(): express.RequestHandler {
 export function createHttpApp(): express.Application {
   const app = express();
 
+  // Origin 校验(仅为遵循 MCP 规范,默认关闭);/health 在中间件内部放行
+  app.use(createOriginValidationMiddleware());
   // 全局鉴权:覆盖 /mcp 及未来新增路由;/health 在中间件内部放行
   app.use(createAuthMiddleware());
 
@@ -166,6 +269,9 @@ export function createHttpApp(): express.Application {
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok' });
   });
+
+  // 兜底错误处理须在所有路由之后注册
+  app.use(createErrorHandler());
 
   return app;
 }
@@ -229,6 +335,8 @@ export function startHttpServer(port?: number, registerSignals = true) {
 export function createSseApp(): { app: express.Application; closeAllSessions: () => void } {
   const app = express();
 
+  // Origin 校验(仅为遵循 MCP 规范,默认关闭);/health 在中间件内部放行
+  app.use(createOriginValidationMiddleware());
   // 全局鉴权:覆盖 /sse 与 /messages;/health 在中间件内部放行
   app.use(createAuthMiddleware());
 
@@ -337,6 +445,9 @@ export function createSseApp(): { app: express.Application; closeAllSessions: ()
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', activeSessions: sessions.size });
   });
+
+  // 兜底错误处理须在所有路由之后注册
+  app.use(createErrorHandler());
 
   return {
     app,
