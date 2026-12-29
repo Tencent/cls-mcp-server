@@ -63,7 +63,9 @@
 | `TENCENTCLOUD_SECRET_ID` | 是 | - | 腾讯云 API 密钥 SecretId |
 | `TENCENTCLOUD_SECRET_KEY` | 是 | - | 腾讯云 API 密钥 SecretKey |
 | `TENCENTCLOUD_API_BASE_HOST` | 否 | `tencentcloudapi.com` | 腾讯云 API 基础域名。在腾讯云 VPC 内网环境中应配置为 `internal.tencentcloudapi.com` |
-| `MCP_AUTH_TOKEN` | 否 | - | `http` / `sse` 模式下的 Bearer Token。配置后，除 `/health` 外的所有请求都需携带 `Authorization: Bearer <token>`。**这只是最低限度的安全护栏，详见[安全说明](#安全说明)。** |
+| `MCP_AUTH_TOKEN` | 否 | - | `http` / `sse` 模式下的 Bearer Token。配置后，除 `/health` 外的所有请求都需携带 `Authorization: Bearer <token>`。`HOST` 非 loopback 时必填。**这只是最低限度的安全护栏，详见[安全说明](#安全说明)。** |
+| `HOST` | 否 | `127.0.0.1` | `http` / `sse` 模式监听地址，默认仅 loopback；设置为 `0.0.0.0` 时监听全部网卡（此时必须配置 `MCP_AUTH_TOKEN`） |
+| `MCP_ALLOWED_HOSTS` | 否 | - | 逗号分隔的额外可信主机名，用于放行 `Host` / `Origin` 头（如反向代理域名 `cls.example.com`） |
 | `MAX_LENGTH` | 否 | 不限制 | 返回内容最大长度，用于适配模型 Token 限制 |
 | `PORT` | 否 | `3000` | `http` / `sse` 模式下的服务端口 |
 | `TZ` | 否 | 系统时区 | 时区设置，如 `Asia/Shanghai`。在时间转换工具（`ConvertTimeStringToTimestamp`、`ConvertTimestampToTimeString`）中使用 |
@@ -79,6 +81,12 @@
 - 部署在 VPC / 私有网络内，绝不暴露到公网。
 - 置于 API 网关、反向代理或 Ingress 之后，由网关层统一做鉴权（SSO / JWT / mTLS / IP 白名单）。
 - 将凭据限制为**最小权限**的 CAM 子账号（仅授予实际需要的 CLS 操作与资源）。
+
+### 默认 loopback 绑定与 Host / Origin 校验
+
+`http` / `sse` 模式默认只监听 `127.0.0.1`，`localhost:3000` 的本地部署不会被局域网访问。服务还会校验请求的 `Host` 与 `Origin` 头（不合法返回 403，符合 MCP Streamable HTTP 规范），阻断 DNS rebinding 与跨站调用；`/health` 仍放行供探针使用。
+
+仅在端点已有防护时才设置 `HOST` 为非 loopback 地址（如 Docker 中的 `0.0.0.0`）：此时**必须**配置 `MCP_AUTH_TOKEN`，否则服务拒绝启动。若客户端通过其他域名访问，需把该域名加入 `MCP_ALLOWED_HOSTS`，否则请求会返回 403。
 
 ### Bearer Token（最低安全护栏）
 
@@ -157,7 +165,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 默认只监听 127.0.0.1；设置 HOST=0.0.0.0 时必须同时配置 MCP_AUTH_TOKEN
+# HOST=127.0.0.1
+# 可选：启用内置 Bearer Token（HOST 非 loopback 时必填，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -198,7 +208,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 默认只监听 127.0.0.1；设置 HOST=0.0.0.0 时必须同时配置 MCP_AUTH_TOKEN
+# HOST=127.0.0.1
+# 可选：启用内置 Bearer Token（HOST 非 loopback 时必填，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -274,7 +286,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 默认只监听 127.0.0.1；设置 HOST=0.0.0.0 时必须同时配置 MCP_AUTH_TOKEN
+# HOST=127.0.0.1
+# 可选：启用内置 Bearer Token（HOST 非 loopback 时必填，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -311,7 +325,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # 如在腾讯云 VPC 内网环境中部署，取消下行注释
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# 可选：启用内置 Bearer Token（推荐，详见「安全说明」）
+# 默认只监听 127.0.0.1；设置 HOST=0.0.0.0 时必须同时配置 MCP_AUTH_TOKEN
+# HOST=127.0.0.1
+# 可选：启用内置 Bearer Token（HOST 非 loopback 时必填，详见「安全说明」）
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -356,6 +372,8 @@ docker build -t cls-mcp-server .
 
 ```bash
 docker run -d -p 3000:3000 \
+  -e HOST=0.0.0.0 \
+  -e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING> \
   -e TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID> \
   -e TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY> \
   -e TZ=Asia/Shanghai \
@@ -365,9 +383,9 @@ docker run -d -p 3000:3000 \
 
 > 如需使用 SSE 传输，可追加 `-e TRANSPORT=sse`，客户端以 `"type": "sse"` 指向 `/sse`。
 
-> 如需启用内置 Bearer Token，可追加 `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`。**这只是最低安全护栏，请勿将容器端口暴露到公网，详见[安全说明](#安全说明)。**
+> 端口映射需要 `HOST=0.0.0.0` 才能访问；非 loopback 绑定必须配置 `MCP_AUTH_TOKEN`。若客户端通过 `localhost` 之外的域名访问容器，需追加 `-e MCP_ALLOWED_HOSTS=<HOST_NAME>`。**这只是最低安全护栏，请勿将容器端口暴露到公网，详见[安全说明](#安全说明)。**
 
-3. 在 MCP 客户端中配置：
+3. 在 MCP 客户端中配置（带上上面设置的 Bearer Token）：
 
 ```json
 {
@@ -376,7 +394,10 @@ docker run -d -p 3000:3000 \
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://localhost:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_AUTH_TOKEN>"
+      }
     }
   }
 }

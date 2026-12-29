@@ -1,3 +1,4 @@
+import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -7,6 +8,8 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 // 复用 log-enhancement-tools.test.ts 的 mock 模式：在 import 业务代码前 mock 掉腾讯云 SDK
 let createHttpApp: typeof import('../index.js')['createHttpApp'];
 let parsePort: typeof import('../index.js')['parsePort'];
+let resolveBindHost: typeof import('../index.js')['resolveBindHost'];
+let startHttpServer: typeof import('../index.js')['startHttpServer'];
 
 // 全文件共用一个 server,避免反复 listen/close 触发 Node fetch 的 keep-alive 连接池 race
 let baseUrl = '';
@@ -50,6 +53,8 @@ beforeAll(async () => {
   const mod = await import('../index.js');
   createHttpApp = mod.createHttpApp;
   parsePort = mod.parsePort;
+  resolveBindHost = mod.resolveBindHost;
+  startHttpServer = mod.startHttpServer;
 
   // 启动一个监听随机端口的 server,所有测试共享。
   // listen(0) 让 OS 分配端口,避免 CI 端口冲突。
@@ -431,6 +436,204 @@ describe('SSE transport - Bearer Token 鉴权', () => {
       expect(tools.length).toBeGreaterThan(0);
     } finally {
       await client.close().catch(() => {});
+    }
+  });
+});
+
+// ==================== 绑定地址与 Host / Origin 校验 ====================
+
+describe('resolveBindHost', () => {
+  it('默认绑定 loopback', () => {
+    expect(resolveBindHost(undefined)).toBe('127.0.0.1');
+    expect(resolveBindHost('')).toBe('127.0.0.1');
+    expect(resolveBindHost('   ')).toBe('127.0.0.1');
+  });
+
+  it('显式 HOST 原样使用(去空白)', () => {
+    expect(resolveBindHost('0.0.0.0')).toBe('0.0.0.0');
+    expect(resolveBindHost(' 192.168.1.10 ')).toBe('192.168.1.10');
+  });
+});
+
+// Node fetch(undici)不允许覆盖 Host 头,Host 校验用例改用原生 http.request 显式发送。
+function rawRequest(
+  method: 'GET' | 'POST',
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+  body?: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method,
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => (data += chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: data }));
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+const validationInitBody = () =>
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+  });
+
+function postMcp(headers: Record<string, string>) {
+  return fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      ...headers,
+    },
+    body: validationInitBody(),
+  });
+}
+
+describe('HTTP transport - Host / Origin 校验', () => {
+  it('无 Origin 且 Host 为 loopback 时正常处理', async () => {
+    const res = await postMcp({});
+    expect(res.status).toBe(200);
+  });
+
+  it('非法 Origin 返回 403 + JSON-RPC envelope', async () => {
+    const res = await postMcp({ origin: 'http://evil.example' });
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    expect(body.jsonrpc).toBe('2.0');
+    expect(body.error?.code).toBe(-32000);
+    expect(body.error?.message).toContain('Origin');
+  });
+
+  it('合法 loopback Origin 放行', async () => {
+    const res = await postMcp({ origin: 'http://localhost:3000' });
+    expect(res.status).toBe(200);
+  });
+
+  it('非 http(s) 协议的 Origin 返回 403', async () => {
+    const res = await postMcp({ origin: 'null' });
+    expect(res.status).toBe(403);
+  });
+
+  it('非法 Host(DNS rebinding)返回 403', async () => {
+    const port = Number(new URL(baseUrl).port);
+    const res = await rawRequest('POST', port, '/mcp', { host: 'evil.example' }, validationInitBody());
+    expect(res.status).toBe(403);
+    expect(JSON.parse(res.body).error?.message).toContain('Host');
+  });
+
+  it('/health 不受 Host / Origin 校验影响', async () => {
+    const port = Number(new URL(baseUrl).port);
+    const res = await rawRequest('GET', port, '/health', {
+      host: 'evil.example',
+      origin: 'http://evil.example',
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it('MCP_ALLOWED_HOSTS 显式放行 Host 与 Origin', async () => {
+    const prev = process.env.MCP_ALLOWED_HOSTS;
+    process.env.MCP_ALLOWED_HOSTS = 'trusted.example';
+    try {
+      expect(
+        (
+          await rawRequest(
+            'POST',
+            Number(new URL(baseUrl).port),
+            '/mcp',
+            { host: 'trusted.example' },
+            validationInitBody(),
+          )
+        ).status,
+      ).toBe(200);
+      expect((await postMcp({ origin: 'http://trusted.example' })).status).toBe(200);
+      expect((await postMcp({ origin: 'http://evil.example' })).status).toBe(403);
+    } finally {
+      if (prev === undefined) delete process.env.MCP_ALLOWED_HOSTS;
+      else process.env.MCP_ALLOWED_HOSTS = prev;
+    }
+  });
+});
+
+describe('SSE transport - Host / Origin 校验', () => {
+  let createSseApp: typeof import('../index.js')['createSseApp'];
+  let server: import('node:http').Server;
+  let url = '';
+  let closeAllSessions: () => void;
+
+  beforeAll(async () => {
+    const mod = await import('../index.js');
+    createSseApp = mod.createSseApp;
+    const built = createSseApp();
+    closeAllSessions = built.closeAllSessions;
+    server = built.app.listen(0);
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const { port } = server.address() as AddressInfo;
+    url = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    closeAllSessions();
+    await new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    });
+  });
+
+  const postMessages = (headers: Record<string, string>) =>
+    fetch(`${url}/messages?sessionId=does-not-exist`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+
+  it('非法 Host 的 /messages 返回 403', async () => {
+    const res = await rawRequest(
+      'POST',
+      Number(new URL(url).port),
+      '/messages?sessionId=does-not-exist',
+      { host: 'evil.example' },
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it('非法 Origin 的 /messages 返回 403', async () => {
+    const res = await postMessages({ origin: 'http://evil.example' });
+    expect(res.status).toBe(403);
+  });
+
+  it('合法 Host 的 /messages 走正常 400(未知 session)', async () => {
+    const res = await postMessages({});
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('startHttpServer 默认绑定 loopback', () => {
+  it('listen 地址为 127.0.0.1', async () => {
+    const server = startHttpServer(0, false);
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    try {
+      const addr = server.address() as AddressInfo;
+      expect(addr.address).toBe('127.0.0.1');
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      });
     }
   });
 });

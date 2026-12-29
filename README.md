@@ -63,7 +63,9 @@ Tencent Cloud Log Service (CLS) MCP Server, built on the [Model Context Protocol
 | `TENCENTCLOUD_SECRET_ID` | Yes | - | Tencent Cloud API SecretId |
 | `TENCENTCLOUD_SECRET_KEY` | Yes | - | Tencent Cloud API SecretKey |
 | `TENCENTCLOUD_API_BASE_HOST` | No | `tencentcloudapi.com` | Tencent Cloud API base host. Use `internal.tencentcloudapi.com` in VPC intranet environments |
-| `MCP_AUTH_TOKEN` | No | - | Bearer token for `http` / `sse` mode. When set, every request (except `/health`) must send `Authorization: Bearer <token>`. **This is a minimum safeguard only — see [Security](#security).** |
+| `MCP_AUTH_TOKEN` | No | - | Bearer token for `http` / `sse` mode. When set, every request (except `/health`) must send `Authorization: Bearer <token>`. Required when `HOST` is not loopback. **This is a minimum safeguard only — see [Security](#security).** |
+| `HOST` | No | `127.0.0.1` | Bind address for `http` / `sse` mode. Listens on loopback by default; set `0.0.0.0` to listen on all interfaces (requires `MCP_AUTH_TOKEN`) |
+| `MCP_ALLOWED_HOSTS` | No | - | Comma-separated extra host names allowed in `Host` / `Origin` headers, e.g. `cls.example.com` when accessing through a reverse proxy |
 | `MAX_LENGTH` | No | Unlimited | Max response length, used to fit model token limits |
 | `PORT` | No | `3000` | Server port for `http` / `sse` mode |
 | `TZ` | No | System timezone | Timezone setting, e.g. `Asia/Shanghai`. Used by time conversion tools (`ConvertTimeStringToTimestamp`, `ConvertTimestampToTimeString`) |
@@ -79,6 +81,12 @@ This server runs with a **single set of Tencent Cloud credentials** (`TENCENTCLO
 - Deploying inside a VPC / private network and never exposing it to the public internet.
 - Placing it behind an API gateway, reverse proxy, or ingress that enforces authentication (SSO / JWT / mTLS / IP allowlist).
 - Restricting the credentials to a **least-privilege** CAM sub-account (only the CLS actions and resources actually needed).
+
+### Loopback binding and Host / Origin validation
+
+`http` / `sse` mode binds to `127.0.0.1` by default, so a `localhost:3000` setup is not reachable from the LAN. The server also validates incoming `Host` and `Origin` headers (403 on untrusted values, as required by the MCP Streamable HTTP spec), which blocks DNS rebinding and cross-site calls. `/health` stays reachable for probes.
+
+Set `HOST` to a non-loopback address (e.g. `0.0.0.0` in Docker) only when the endpoint is protected: `MCP_AUTH_TOKEN` is then **required** — the server refuses to start without it. If clients reach the service through another host name, add it to `MCP_ALLOWED_HOSTS`, otherwise those requests get 403.
 
 ### Bearer Token (minimum safeguard)
 
@@ -157,7 +165,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Listen on loopback by default; set HOST=0.0.0.0 only when MCP_AUTH_TOKEN is configured
+# HOST=127.0.0.1
+# Optional: enable the built-in Bearer token (required when HOST is not loopback)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -198,7 +208,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Listen on loopback by default; set HOST=0.0.0.0 only when MCP_AUTH_TOKEN is configured
+# HOST=127.0.0.1
+# Optional: enable the built-in Bearer token (required when HOST is not loopback)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -274,7 +286,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Listen on loopback by default; set HOST=0.0.0.0 only when MCP_AUTH_TOKEN is configured
+# HOST=127.0.0.1
+# Optional: enable the built-in Bearer token (required when HOST is not loopback)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -311,7 +325,9 @@ TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID>
 TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY>
 # Uncomment the following line if deploying within a Tencent Cloud VPC
 # TENCENTCLOUD_API_BASE_HOST=internal.tencentcloudapi.com
-# Optional: enable the built-in Bearer token (recommended, see Security section)
+# Listen on loopback by default; set HOST=0.0.0.0 only when MCP_AUTH_TOKEN is configured
+# HOST=127.0.0.1
+# Optional: enable the built-in Bearer token (required when HOST is not loopback)
 # MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>
 PORT=3000
 TZ=Asia/Shanghai
@@ -356,6 +372,8 @@ docker build -t cls-mcp-server .
 
 ```bash
 docker run -d -p 3000:3000 \
+  -e HOST=0.0.0.0 \
+  -e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING> \
   -e TENCENTCLOUD_SECRET_ID=<YOUR_SECRET_ID> \
   -e TENCENTCLOUD_SECRET_KEY=<YOUR_SECRET_KEY> \
   -e TZ=Asia/Shanghai \
@@ -365,9 +383,9 @@ docker run -d -p 3000:3000 \
 
 > To run the SSE transport instead, add `-e TRANSPORT=sse` and point the client at `/sse` with `"type": "sse"`.
 
-> To enable the built-in Bearer token, add `-e MCP_AUTH_TOKEN=<A_LONG_RANDOM_STRING>`. **This is a minimum safeguard — do not expose the container port publicly. See [Security](#security).**
+> `HOST=0.0.0.0` is required for the published port to be reachable; `MCP_AUTH_TOKEN` is mandatory for non-loopback binds. If clients reach the container through a host name other than `localhost`, add it via `-e MCP_ALLOWED_HOSTS=<HOST_NAME>`. **This is a minimum safeguard — do not expose the container port publicly. See [Security](#security).**
 
-3. Configure your MCP client:
+3. Configure your MCP client (include the Bearer token you set above):
 
 ```json
 {
@@ -376,7 +394,10 @@ docker run -d -p 3000:3000 \
       "name": "cls-mcp-server",
       "type": "http",
       "isActive": true,
-      "url": "http://localhost:3000/mcp"
+      "url": "http://localhost:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_AUTH_TOKEN>"
+      }
     }
   }
 }

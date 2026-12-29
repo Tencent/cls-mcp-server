@@ -111,6 +111,109 @@ export function createAuthMiddleware(): express.RequestHandler {
 }
 
 /**
+ * 解析绑定地址。默认只监听 loopback,避免 http/sse 模式默认暴露到局域网。
+ * HOST 未配置或为空白时回退 127.0.0.1;显式设置(如 0.0.0.0)时原样使用。
+ */
+export function resolveBindHost(value: string | undefined = process.env.HOST): string {
+  const host = (value ?? '').trim();
+  return host || '127.0.0.1';
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+/** 去掉 Host 头的端口部分,IPv6 保留方括号。 */
+function stripPort(host: string): string {
+  const value = host.trim().toLowerCase();
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']');
+    return end > 0 ? value.slice(0, end + 1) : value;
+  }
+  return value.replace(/:\d+$/, '');
+}
+
+/**
+ * 允许出现在 Host / Origin 里的主机名。
+ * loopback 始终允许;绑定地址本身(非通配)与 MCP_ALLOWED_HOSTS 可补充显式信任的域名。
+ */
+function allowedRequestHosts(): Set<string> {
+  const hosts = new Set(LOOPBACK_HOSTS);
+  const bind = resolveBindHost().toLowerCase();
+  if (bind && bind !== '0.0.0.0' && bind !== '::' && !LOOPBACK_HOSTS.has(bind)) {
+    hosts.add(stripPort(bind));
+  }
+  for (const raw of (process.env.MCP_ALLOWED_HOSTS || '').split(',')) {
+    const extra = raw.trim().toLowerCase();
+    if (extra) hosts.add(extra);
+  }
+  return hosts;
+}
+
+function rejectUntrusted(res: express.Response, message: string): void {
+  res.status(403).json({
+    jsonrpc: '2.0',
+    error: { code: -32000, message },
+    id: null,
+  });
+}
+
+/**
+ * Host / Origin 校验中间件。
+ *
+ * MCP Streamable HTTP 规范要求校验 Origin 并对不合法来源返回 403,以防止
+ * 浏览器页面借用本机服务;Host 校验同时阻断 DNS rebinding。/health 放行,
+ * 供探针和负载均衡健康检查使用。
+ *
+ * 行为:
+ *  - Host 只允许 loopback、HOST 指定的绑定地址以及 MCP_ALLOWED_HOSTS 白名单。
+ *  - 无 Origin 头(非浏览器客户端)放行;存在 Origin 时要求 http(s) 且
+ *    主机名在上述白名单内,否则返回 403 与 JSON-RPC envelope。
+ */
+export function createRequestValidationMiddleware(): express.RequestHandler {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path === '/health') return next();
+
+    const allowed = allowedRequestHosts();
+    const host = (req.header('host') || '').trim().toLowerCase();
+    if (!host || (!allowed.has(stripPort(host)) && !allowed.has(host))) {
+      rejectUntrusted(res, 'Forbidden: untrusted Host header.');
+      return;
+    }
+
+    const origin = req.header('origin');
+    if (origin) {
+      let parsed: URL;
+      try {
+        parsed = new URL(origin);
+      } catch {
+        rejectUntrusted(res, 'Forbidden: invalid Origin header.');
+        return;
+      }
+      const originHost = parsed.host.toLowerCase();
+      if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        (!allowed.has(parsed.hostname.toLowerCase()) && !allowed.has(originHost))
+      ) {
+        rejectUntrusted(res, 'Forbidden: untrusted Origin header.');
+        return;
+      }
+    }
+
+    return next();
+  };
+}
+
+/** 非 loopback 绑定必须配置 token,否则拒绝启动(fail closed)。 */
+function assertBindAllowed(host: string): void {
+  if (!LOOPBACK_HOSTS.has(host.toLowerCase()) && !(process.env.MCP_AUTH_TOKEN || '').trim()) {
+    console.error(
+      '[MCP] Refusing to start: HOST is not loopback and MCP_AUTH_TOKEN is not set. ' +
+        'Set MCP_AUTH_TOKEN or bind to 127.0.0.1.',
+    );
+    process.exit(1);
+  }
+}
+
+/**
  * 构建 Streamable HTTP 模式下的 Express 应用,以无状态模式运行:
  * 每个 POST /mcp 请求独立创建 McpServer + Transport,请求结束即释放,
  * 无需维护会话、心跳、空闲超时等状态,天然支持水平扩容。
@@ -120,6 +223,8 @@ export function createAuthMiddleware(): express.RequestHandler {
 export function createHttpApp(): express.Application {
   const app = express();
 
+  // Host / Origin 校验先于鉴权:拦截 DNS rebinding 与跨站请求
+  app.use(createRequestValidationMiddleware());
   // 全局鉴权:覆盖 /mcp 及未来新增路由;/health 在中间件内部放行
   app.use(createAuthMiddleware());
 
@@ -176,15 +281,15 @@ export function createHttpApp(): express.Application {
  * @param registerSignals 是否注册 SIGTERM/SIGINT。测试场景应传 false 避免污染。
  * @returns http.Server 实例,测试中可直接 close()
  */
-export function startHttpServer(port?: number, registerSignals = true) {
+export function startHttpServer(port?: number, registerSignals = true, host: string = resolveBindHost()) {
   const app = createHttpApp();
   const resolvedPort = port ?? parsePort(process.env.PORT, 3000);
-  const httpServer = app.listen(resolvedPort);
+  const httpServer = app.listen(resolvedPort, host);
 
   httpServer.on('listening', () => {
     const addr = httpServer.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : resolvedPort;
-    console.log(`Started cls-mcp-server in streamable-http transport on port ${actualPort}.`);
+    console.log(`Started cls-mcp-server in streamable-http transport on ${host}:${actualPort}.`);
   });
   httpServer.on('error', (error: NodeJS.ErrnoException) => {
     console.error(`[MCP] Failed to listen on port ${resolvedPort}:`, error?.code || error);
@@ -229,6 +334,8 @@ export function startHttpServer(port?: number, registerSignals = true) {
 export function createSseApp(): { app: express.Application; closeAllSessions: () => void } {
   const app = express();
 
+  // Host / Origin 校验先于鉴权:拦截 DNS rebinding 与跨站请求
+  app.use(createRequestValidationMiddleware());
   // 全局鉴权:覆盖 /sse 与 /messages;/health 在中间件内部放行
   app.use(createAuthMiddleware());
 
@@ -351,11 +458,13 @@ function main() {
   const transport = process.env.TRANSPORT;
   if (transport === 'sse') {
     const port = parsePort(process.env.PORT, 3000);
+    const host = resolveBindHost();
+    assertBindAllowed(host);
     const { app, closeAllSessions } = createSseApp();
 
-    app.listen(port);
+    app.listen(port, host);
 
-    console.log(`Started cls-mcp-server in sse transport on port ${port}.`);
+    console.log(`Started cls-mcp-server in sse transport on ${host}:${port}.`);
 
     // 优雅关闭：主动关闭所有 SSE 连接，让客户端感知到断开并触发重连
     const gracefulShutdown = () => {
@@ -369,6 +478,7 @@ function main() {
     if (transport === 'streamable-http') {
       console.warn('[MCP] TRANSPORT="streamable-http" is deprecated, please use TRANSPORT="http" instead.');
     }
+    assertBindAllowed(resolveBindHost());
     startHttpServer();
   } else {
     const stdioTransport = new StdioServerTransport();
