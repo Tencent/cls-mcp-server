@@ -8,6 +8,38 @@ import { z } from 'zod';
 import { CreateClsClientFn, McpServerInstance, NO_REGION_PROVIDED_ERROR_MESSAGE, regionSchema } from '../constants';
 import { formatResponse } from '../utils';
 
+const metricSeries = z.object({
+  metric: z.record(z.string(), z.string()),
+  values: z.array(z.tuple([z.number(), z.string()])),
+});
+
+type MetricPoint = [number, string];
+
+function summarizeSeries({ metric, values }: z.infer<typeof metricSeries>) {
+  let first: MetricPoint | null = null;
+  let last: MetricPoint | null = null;
+  let min: MetricPoint | null = null;
+  let max: MetricPoint | null = null;
+  let nonFinite = 0;
+
+  for (const point of values) {
+    const [time, raw] = point;
+    if (['NaN', '+Inf', '-Inf', 'Inf'].includes(raw)) {
+      nonFinite += 1;
+      continue;
+    }
+    const value = Number(raw);
+    if (!raw.trim() || !Number.isFinite(value)) throw new Error('Invalid metric sample');
+
+    if (!first || time < first[0]) first = point;
+    if (!last || time > last[0]) last = point;
+    // 同一极值多次出现时保留最早时间，返回原始值字符串。
+    if (!min || value < Number(min[1]) || (value === Number(min[1]) && time < min[0])) min = point;
+    if (!max || value > Number(max[1]) || (value === Number(max[1]) && time < max[0])) max = point;
+  }
+  return { metric, count: values.length, nonFinite, first, last, min, max };
+}
+
 export function registerMetricTools(mcpServer: McpServerInstance, createClsClient: CreateClsClientFn): void {
   mcpServer.registerTool(
     'QueryMetric',
@@ -90,9 +122,12 @@ export function registerMetricTools(mcpServer: McpServerInstance, createClsClien
             '查询结束时间，秒级 Unix 时间戳。应当先调用 ConvertTimestampToTimeString 工具获取当前时间（不传 timestamp 参数即获取当前时间），基于时间字符串计算好目标时间后，再调用 ConvertTimeStringToTimestamp 工具并指定 unit 为 "seconds" 直接获取秒级时间戳传入。End减去Start的时间范围建议不要过大，建议默认近15分钟，否则会导致返回过多数据，影响性能。',
           ),
         Step: z.number().describe('查询时间间隔，单位秒。例如 60 表示每 60 秒一个数据点。'),
+        Summary: z.boolean().optional().describe(
+          '设为 true 时按时序返回样本总数、非有限值数量、首末有限值和极值及其时间。查峰值或趋势时可节省上下文，默认返回全部采样点。',
+        ),
       },
     },
-    async ({ Region: regionFromAI, TopicId, Query, Start, End, Step }): Promise<CallToolResult> => {
+    async ({ Region: regionFromAI, TopicId, Query, Start, End, Step, Summary }): Promise<CallToolResult> => {
       try {
         const region = regionFromAI;
         if (!region) {
@@ -109,7 +144,15 @@ export function registerMetricTools(mcpServer: McpServerInstance, createClsClien
         };
 
         const response = await clsClient.QueryRangeMetric(capiParams);
-        return formatResponse(response);
+        if (!Summary || response.ResultType !== 'matrix') return formatResponse(response);
+
+        const { Result, ...metadata } = response;
+        try {
+          const series = z.array(metricSeries).parse(JSON.parse(Result ?? ''));
+          return formatResponse({ ...metadata, SeriesSummary: series.map(summarizeSeries) });
+        } catch {
+          return formatResponse({ ...metadata, message: '无法解析指标矩阵，请关闭 Summary 查看原始结果。' }, true);
+        }
       } catch (e: any) {
         return formatResponse({ message: String(e), stack: e?.stack, ...e }, true);
       }

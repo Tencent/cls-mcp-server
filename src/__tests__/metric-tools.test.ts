@@ -152,6 +152,50 @@ describe('QueryRangeMetric', () => {
     expect(result.isError).toBe(true);
   });
 
+  const query = { Region: 'ap-guangzhou', TopicId: 'topic-123', Query: 'up', Start: 0, End: 60, Step: 10 };
+
+  it('按标签汇总时间序列，保留极值发生时间和非有限值计数', async () => {
+    const response = {
+      RequestId: 'metric-summary',
+      ResultType: 'matrix',
+      Result: JSON.stringify([
+        { metric: { zone: 'a' }, values: [[40, '1e2'], [20, '-2.5'], [0, '0'], [30, '100'], [10, 'NaN']] },
+        { metric: { zone: 'b' }, values: [[0, '+Inf'], [10, '-Inf']] },
+        { metric: {}, values: [] },
+      ]),
+    };
+    mockQueryRangeMetric.mockResolvedValue(response);
+    const summary = await client.callTool({ name: 'QueryRangeMetric', arguments: { ...query, Summary: true } });
+    expect(summary.isError).toBeFalsy();
+    expect(parseResult(summary)).toEqual({
+      RequestId: 'metric-summary',
+      ResultType: 'matrix',
+      SeriesSummary: [
+        { metric: { zone: 'a' }, count: 5, nonFinite: 1, first: [0, '0'], last: [40, '1e2'], min: [20, '-2.5'], max: [30, '100'] },
+        { metric: { zone: 'b' }, count: 2, nonFinite: 2, first: null, last: null, min: null, max: null },
+        { metric: {}, count: 0, nonFinite: 0, first: null, last: null, min: null, max: null },
+      ],
+    });
+    const { Region: _region, ...sdkArgs } = query;
+    expect(mockQueryRangeMetric).toHaveBeenCalledExactlyOnceWith(sdkArgs);
+    const original = await client.callTool({ name: 'QueryRangeMetric', arguments: query });
+    expect(parseResult(original)).toEqual(response);
+  });
+
+  it('摘要模式下保留非矩阵结果', async () => {
+    const response = { ResultType: 'scalar', Result: '[60,"42"]', RequestId: 'scalar' };
+    mockQueryRangeMetric.mockResolvedValue(response);
+    const result = await client.callTool({ name: 'QueryRangeMetric', arguments: { ...query, Summary: true } });
+    expect(parseResult(result)).toEqual(response);
+  });
+
+  it.each(['invalid JSON', '[{"metric":{},"values":[[0,"bad"]]}]'])('无效矩阵不返回误导性摘要 %s', async Result => {
+    mockQueryRangeMetric.mockResolvedValue({ ResultType: 'matrix', Result, RequestId: 'invalid-matrix' });
+    const result = await client.callTool({ name: 'QueryRangeMetric', arguments: { ...query, Summary: true } });
+    expect(result.isError).toBe(true);
+    expect(parseResult(result).RequestId).toBe('invalid-matrix');
+  });
+
   it('Start/End/Step 正确透传给 SDK', async () => {
     mockQueryRangeMetric.mockResolvedValue({ ResultType: 'matrix', Result: '[]', RequestId: 'req-4' });
     await client.callTool({

@@ -26,6 +26,16 @@ Tencent Cloud Log Service (CLS) MCP Server, built on the [Model Context Protocol
 | `QueryMetric` | Query real-time values of metric topics (PromQL syntax) |
 | `QueryRangeMetric` | Query metric data trends over a time range |
 
+For a long range, pass `"Summary": true` to `QueryRangeMetric` to inspect peaks
+without sending every sample to the model. A matrix response then includes
+`SeriesSummary` in place of `Result`. Each entry retains its metric labels,
+total sample count (`count`), non-finite count (`nonFinite`), and the first,
+last, minimum and maximum finite samples as `[Unix seconds, value string]`.
+Ties use the earliest timestamp. All four samples are null if none are finite.
+
+Omit `Summary` for the full response. The option is applied locally, so the
+query and number of samples fetched from CLS stay the same.
+
 ### Alarm Management
 | Tool | Description |
 | --- | --- |
