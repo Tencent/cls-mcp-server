@@ -20,6 +20,10 @@
 | `DescribeLogHistogram` | 获取指定时间范围内的日志分布直方图数据 |
 | `DescribeIndex` | 获取日志主题的索引配置信息（字段索引、全文索引等） |
 
+要找出错误日志最集中的连续 5 分钟，可调用 `DescribeLogHistogram`，传入地域、主题、查询时间范围、`Query: "level:ERROR"`、`Interval: 60000` 和 `PeakWindowBuckets: 5`。请按实际索引调整查询语句。
+
+工具按返回的 `Interval` 在本地滑动窗口，只比较查询范围内完整、连续的时间桶，缺失的桶不会当作零。并列取最早窗口。结果中 `PeakWindow` 替代 `HistogramInfos`，包含毫秒时间戳 `Start`（含）、`EndExclusive`（不含）和窗口内的 `Count`。没有合格窗口时返回 `null`。`TotalCount` 仍表示整个查询的命中量。省略 `PeakWindowBuckets` 即返回原始直方图。
+
 ### 指标查询
 | 工具名称 | 描述 |
 | --- | --- |

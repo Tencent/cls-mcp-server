@@ -23,6 +23,40 @@ import {
 } from '../constants';
 import { formatResponse } from '../utils';
 
+const histogram = z.object({
+  Interval: z.number().int().positive(),
+  HistogramInfos: z.array(z.object({ BTime: z.number().int(), Count: z.number().int().nonnegative() })),
+});
+
+function peakWindow(response: unknown, width: number, from: number, to: number) {
+  const { Interval: interval, HistogramInfos: bins } = histogram.parse(response);
+  // Zod returns a copy. Leave the SDK response in its original order.
+  bins.sort((a, b) => a.BTime - b.BTime);
+  let peak: { Start: number; EndExclusive: number; Count: number } | null = null;
+  let sum = 0;
+  let start = 0;
+  for (let i = 0; i < bins.length; i++) {
+    const { BTime, Count } = bins[i];
+    if (i && BTime === bins[i - 1].BTime) throw new Error('直方图包含重复的 BTime');
+    // A gap breaks the run. Never fill an absent bucket with zero.
+    if (i && BTime - bins[i - 1].BTime !== interval) {
+      start = i;
+      sum = 0;
+    }
+    if (i - start === width) {
+      sum -= bins[start].Count;
+      start += 1;
+    }
+    sum += Count;
+    if (!Number.isSafeInteger(sum)) throw new Error('窗口计数超出安全整数范围');
+    if (i - start + 1 !== width || bins[start].BTime < from || BTime + interval > to) continue;
+    if (!peak || sum > peak.Count) {
+      peak = { Start: bins[start].BTime, EndExclusive: BTime + interval, Count: sum };
+    }
+  }
+  return peak;
+}
+
 export function registerLogSearchTools(mcpServer: McpServerInstance, createClsClient: CreateClsClientFn): void {
   mcpServer.registerTool(
     'SearchLog',
@@ -343,7 +377,8 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         '- 如果日志主题支持 SQL 分析（标准存储），应优先使用 SearchLog 工具通过管道符 | 进行时间分组统计，功能更强大\n' +
         '- 本工具适用于不支持 SQL 分析的日志主题（如低频存储主题），或只需快速查看日志量时间趋势的场景\n\n' +
         'Query 参数使用 CQL 语法，建议先使用 TextToSearchLogQuery 生成。\n\n' +
-        '返回信息包含：Interval（时间间隔）、TotalCount（总日志条数）、HistogramInfos（各时间段的 BTime 起始时间和 Count 日志计数）。',
+        '需要定位日志最集中的连续时段时，传入 PeakWindowBuckets。仅比较查询范围内完整且连续的时间桶，返回峰值窗口代替直方图明细。\n' +
+        '默认返回信息包含：Interval（时间间隔）、TotalCount（总日志条数）、HistogramInfos（各时间段的 BTime 起始时间和 Count 日志计数）。',
       inputSchema: {
         Region: regionSchema,
         TopicId: z.string().describe('日志主题 ID，需要查询直方图的日志主题标识符。'),
@@ -356,9 +391,17 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
           .describe(
             '统计时间间隔，单位毫秒。常用值：60000（1分钟）、300000（5分钟）、600000（10分钟）。不传则系统自动计算。',
           ),
+        PeakWindowBuckets: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe(
+            '峰值窗口的连续桶数。如 Interval 为 60000 时填 5，即找出日志最多的连续 5 分钟。并列取最早，无完整窗口则 PeakWindow 为 null。',
+          ),
       },
     },
-    async ({ Region: regionFromAI, TopicId, From, To, Query, Interval }): Promise<CallToolResult> => {
+    async ({ Region: regionFromAI, TopicId, From, To, Query, Interval, PeakWindowBuckets }): Promise<CallToolResult> => {
       try {
         const region = regionFromAI;
         if (!region) {
@@ -376,7 +419,10 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         };
 
         const response = await clsClient.DescribeLogHistogram(capiParams);
-        return formatResponse(response);
+        if (PeakWindowBuckets === undefined) return formatResponse(response);
+        const { HistogramInfos, ...metadata } = response;
+        const PeakWindow = peakWindow({ Interval: response.Interval, HistogramInfos }, PeakWindowBuckets, From, To);
+        return formatResponse({ ...metadata, PeakWindowBuckets, PeakWindow });
       } catch (e: any) {
         return formatResponse({ message: String(e), stack: e?.stack, ...e }, true);
       }

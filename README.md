@@ -20,6 +20,10 @@ Tencent Cloud Log Service (CLS) MCP Server, built on the [Model Context Protocol
 | `DescribeLogHistogram` | Get log distribution histogram data within a specified time range |
 | `DescribeIndex` | Get index configuration of a log topic (fields, full-text index, etc.) |
 
+To locate the busiest five minutes of errors, call `DescribeLogHistogram` with the region, topic, time range, `Query: "level:ERROR"` (adjust to your index), `Interval: 60000` and `PeakWindowBuckets: 5`.
+
+The tool slides a window over complete, consecutive buckets using the returned `Interval`. It skips partial edges and never fills gaps with zeros. Ties go to the earliest window. `PeakWindow` replaces `HistogramInfos` with `Start` (inclusive), `EndExclusive` (exclusive), both in milliseconds, and `Count`. It is `null` if no window qualifies. `TotalCount` still covers the whole query. Omit `PeakWindowBuckets` to get the original histogram.
+
 ### Metric Query
 | Tool | Description |
 | --- | --- |

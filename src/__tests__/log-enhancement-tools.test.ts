@@ -224,6 +224,70 @@ describe('DescribeLogHistogram', () => {
     const data = parseResult(result);
     expect(data.TotalCount).toBe(200);
     expect(data.HistogramInfos).toHaveLength(2);
+    expect(data.PeakWindow).toBeUndefined();
+  });
+
+  const queryPeak = (width: number) =>
+    client.callTool({
+      name: 'DescribeLogHistogram',
+      arguments: {
+        Region: 'ap-guangzhou',
+        TopicId: 'topic-123',
+        From: 1001,
+        To: 8999,
+        Query: 'level:ERROR',
+        PeakWindowBuckets: width,
+      },
+    });
+
+  it('按实际间隔滑动，排除边缘残桶、缺口及空档，并列取最早窗口', async () => {
+    const bins = [[8000, 99], [6000, 5], [7000, 6], [4000, 6], [3000, 5], [2000, 1], [1000, 99]];
+    const HistogramInfos = bins.map(([BTime, Count]) => ({ BTime, Count }));
+    mockDescribeLogHistogram.mockResolvedValue({ Interval: 1000, TotalCount: 221, HistogramInfos, RequestId: 'id' });
+
+    const result = await queryPeak(2);
+    expect(result.isError).toBeFalsy();
+    expect(parseResult(result)).toEqual({
+      Interval: 1000,
+      TotalCount: 221,
+      RequestId: 'id',
+      PeakWindowBuckets: 2,
+      PeakWindow: { Start: 3000, EndExclusive: 5000, Count: 11 },
+    });
+    expect(mockDescribeLogHistogram).toHaveBeenCalledTimes(1);
+    expect(mockDescribeLogHistogram.mock.calls[0][0]).not.toHaveProperty('PeakWindowBuckets');
+    expect(HistogramInfos[0].BTime).toBe(8000);
+  });
+
+  it('区分连续零计数和没有完整窗口', async () => {
+    const HistogramInfos = [2000, 3000, 5000].map((BTime) => ({ BTime, Count: 0 }));
+    mockDescribeLogHistogram.mockResolvedValue({ Interval: 1000, HistogramInfos });
+    expect(parseResult(await queryPeak(2)).PeakWindow).toEqual({ Start: 2000, EndExclusive: 4000, Count: 0 });
+    expect(parseResult(await queryPeak(3)).PeakWindow).toBeNull();
+  });
+
+  it('拒绝超出安全整数范围的窗口总数', async () => {
+    const HistogramInfos = [
+      { BTime: 2000, Count: Number.MAX_SAFE_INTEGER },
+      { BTime: 3000, Count: 1 },
+    ];
+    mockDescribeLogHistogram.mockResolvedValue({ Interval: 1000, HistogramInfos });
+    expect((await queryPeak(2)).isError).toBe(true);
+  });
+
+  it.each([0, 1.5, -1])('拒绝非法窗口 %s，不请求云端', async (width) => {
+    expect((await queryPeak(width)).isError).toBe(true);
+    expect(mockDescribeLogHistogram).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ BTime: 2000, Count: 1 }, { BTime: 2000, Count: 2 }],
+    [{ BTime: 2000 }],
+    [{ Count: 1 }],
+    [{ BTime: 3000, Count: -1 }],
+  ])('不根据有歧义的直方图推断峰值', async (...bins) => {
+    mockDescribeLogHistogram.mockResolvedValue({ Interval: 1000, HistogramInfos: bins });
+    expect((await queryPeak(1)).isError).toBe(true);
   });
 
   it('SDK 抛出异常，返回 isError=true', async () => {
