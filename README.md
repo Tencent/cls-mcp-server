@@ -20,6 +20,15 @@ Tencent Cloud Log Service (CLS) MCP Server, built on the [Model Context Protocol
 | `DescribeLogHistogram` | Get log distribution histogram data within a specified time range |
 | `DescribeIndex` | Get index configuration of a log topic (fields, full-text index, etc.) |
 
+#### Continue a raw log search
+
+Set `IncludePagination: true` and omit `Offset` on the first `SearchLog` call. The result contains `Results` and `ListOver`. Continue while `ListOver` is false and a new cursor is available. Keep the time range and all other query parameters fixed.
+
+- For one topic, send the returned `Context` alongside the same `TopicId`.
+- For several topics, match `Topics.Infos` by `TopicId` and copy each cursor into the corresponding entry in the request's `Topics` array. Inspect `Topics.Errors` for partial failures.
+
+Each call fetches one page. A cursor request also returns pagination details. Ordinary searches and SQL analysis keep their array responses. See [CLS SearchLog](https://cloud.tencent.com/document/product/614/56447) for cursor lifetime and result limits.
+
 ### Metric Query
 | Tool | Description |
 | --- | --- |

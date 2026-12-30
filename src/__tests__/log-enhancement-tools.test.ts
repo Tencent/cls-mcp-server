@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from 'vitest';
 
+const mockSearchLog = vi.fn();
 const mockDescribeIndex = vi.fn();
 const mockDescribeLogHistogram = vi.fn();
 const mockChatCompletions = vi.fn();
@@ -15,7 +16,7 @@ beforeAll(async () => {
         DescribeIndex: mockDescribeIndex,
         DescribeLogHistogram: mockDescribeLogHistogram,
         ChatCompletions: mockChatCompletions,
-        SearchLog: vi.fn(),
+        SearchLog: mockSearchLog,
         DescribeLogContext: vi.fn(),
         DescribeTopics: vi.fn(),
         DescribeLogsets: vi.fn(),
@@ -61,6 +62,88 @@ function parseResult(result: Awaited<ReturnType<Client['callTool']>>) {
   const { text } = (result.content as { text: string }[])[0];
   return JSON.parse(text);
 }
+
+describe('SearchLog 分页', () => {
+  const base = { Region: 'ap-guangzhou', From: 1700000000000, To: 1700000001000, Query: '*', Limit: 2 };
+  let client: Client;
+  let serverTransport: InMemoryTransport;
+
+  beforeEach(async () => {
+    mockSearchLog.mockReset();
+    ({ client, serverTransport } = await createTestClient());
+  });
+
+  afterEach(async () => {
+    await serverTransport.close();
+  });
+
+  it('单主题即使首批为空也能用原始游标继续，保留其他参数', async () => {
+    const args = { ...base, TopicId: 'topic-1', IncludePagination: true };
+    mockSearchLog.mockResolvedValueOnce({ Results: [], ListOver: false, Context: 'a+/= b' })
+      .mockResolvedValueOnce({ Results: [{ Time: 1, LogJson: 'last' }], ListOver: true });
+    const first = parseResult(await client.callTool({ name: 'SearchLog', arguments: args }));
+    expect(first).toEqual({ Results: [], ListOver: false, Context: 'a+/= b' });
+    const last = parseResult(await client.callTool({
+      name: 'SearchLog', arguments: { ...args, Context: first.Context },
+    }));
+    expect(last).toEqual({ Results: [{ Time: 1, LogJson: 'last' }], ListOver: true });
+    expect(mockSearchLog).toHaveBeenCalledTimes(2);
+    const original = mockSearchLog.mock.calls[0][0];
+    expect(original).not.toHaveProperty('IncludePagination');
+    expect(original).not.toHaveProperty('Offset');
+    expect(mockSearchLog.mock.calls[1][0]).toEqual({ ...original, Context: 'a+/= b' });
+  });
+
+  it('多主题按 TopicId 透传游标并保留部分失败信息', async () => {
+    const Topics = [{ TopicId: 'one', Context: 'next/1' }, { TopicId: 'two', Context: 'next/2' }];
+    const data = {
+      Infos: [{ TopicId: 'two', Context: 'end/2' }],
+      Errors: [{ TopicId: 'one', ErrorCodeStr: 'FailedOperation' }],
+    };
+    mockSearchLog.mockResolvedValue({ Results: [{ TopicId: 'two', Time: 2 }], ListOver: false, Topics: data });
+    const result = parseResult(await client.callTool({ name: 'SearchLog', arguments: { ...base, Topics } }));
+    expect(mockSearchLog.mock.calls[0][0].Topics).toEqual(Topics);
+    expect(mockSearchLog.mock.calls[0][0]).not.toHaveProperty('Offset');
+    expect(result).toEqual({ Results: [{ TopicId: 'two', Time: 2 }], ListOver: false, Topics: data });
+  });
+
+  it('默认日志和 SQL 分析仍返回数组', async () => {
+    mockSearchLog.mockResolvedValueOnce({ Results: [{ TopicId: 'one', Time: 1 }], Context: 'next' })
+      .mockResolvedValueOnce({ Analysis: true, AnalysisRecords: ['row'] });
+    const args = { ...base, TopicId: 'one' };
+    expect(parseResult(await client.callTool({ name: 'SearchLog', arguments: args }))).toEqual([{ Time: 1 }]);
+    expect(parseResult(await client.callTool({
+      name: 'SearchLog', arguments: { ...args, Query: '* | SELECT count(*)', IncludePagination: true },
+    }))).toEqual(['row']);
+  });
+
+  it('单主题偏移量模式保留默认值和显式值', async () => {
+    mockSearchLog.mockResolvedValue({ Results: [] });
+    const args = { ...base, TopicId: 'one' };
+    await client.callTool({ name: 'SearchLog', arguments: args });
+    await client.callTool({ name: 'SearchLog', arguments: { ...args, Offset: 20 } });
+    expect(mockSearchLog.mock.calls.map(([request]) => request.Offset)).toEqual([0, 20]);
+  });
+
+  it.each([
+    { TopicId: 'one', Context: 'next', Offset: 0 },
+    { TopicId: 'one', IncludePagination: true, Offset: 3 },
+    { Topics: [{ TopicId: 'one', Context: 'next' }], Offset: 1 },
+    { Topics: [{ Context: 'next' }] },
+  ])('拒绝含歧义的分页参数 %o', async (options) => {
+    const result = await client.callTool({ name: 'SearchLog', arguments: { ...base, ...options } });
+    expect(result.isError).toBe(true);
+    expect(mockSearchLog).not.toHaveBeenCalled();
+  });
+
+  it('调用 SDK 之前拒绝混用单主题游标与多主题参数', async () => {
+    const result = await client.callTool({
+      name: 'SearchLog', arguments: { ...base, Topics: [{ TopicId: 'one' }], Context: 'next' },
+    });
+    expect(result.isError).toBe(true);
+    expect(mockSearchLog).not.toHaveBeenCalled();
+  });
+});
 
 // ==================== DescribeIndex ====================
 

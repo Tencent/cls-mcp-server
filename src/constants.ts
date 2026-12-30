@@ -32,10 +32,14 @@ export const MS_TIMESTAMP_FROM_DESC =
 export const MS_TIMESTAMP_TO_DESC =
   '查询结束时间，Unix时间戳（毫秒单位）。应当先调用 ConvertTimestampToTimeString 工具获取当前时间(不传timestamp参数就是获取当前时间)，基于时间字符串计算好From、To参数后，再调用 ConvertTimeStringToTimestamp 工具获取时间戳。To减去From的时间范围建议不要过大，建议默认近15分钟，否则会导致返回的数据过多，影响性能。';
 
+const searchContextSchema = z.string().min(1).optional().describe('上一页返回的原始日志分页游标，请原样传回并保持其他查询参数不变');
 const MultiTopicSearchInformationSchema = z.object({
+  Context: searchContextSchema,
   TopicId: z.string().optional().describe('要检索分析的日志主题ID'),
 });
 export const SearchLogRequestSchema = {
+  IncludePagination: z.boolean().optional().describe('原始日志返回 Results 和分页信息，默认仅返回日志数组'),
+  Context: searchContextSchema,
   From: z.number().describe(MS_TIMESTAMP_FROM_DESC),
   To: z.number().describe(MS_TIMESTAMP_TO_DESC),
   Query: z.string().describe('检索分析语句，最大长度为12KB。如果不限定检索条件，可传 * 或 空字符串，可查询所有日志'),
@@ -51,7 +55,7 @@ export const SearchLogRequestSchema = {
     .default('desc')
     .describe('原始日志是否按时间排序返回；可选值：asc(升序)、desc(降序)，默认为desc'),
   Limit: z.number().optional().default(10).describe('单次查询返回的日志条数，默认为10，最大值为1000'),
-  Offset: z.number().optional().default(0).describe('查询原始日志的偏移量，表示从第几行开始返回原始日志，默认为0'),
+  Offset: z.number().optional().describe('单主题原始日志的偏移量，默认从0开始。游标分页或多主题查询时请省略'),
   SamplingRate: z
     .number()
     .optional()

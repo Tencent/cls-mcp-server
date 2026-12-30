@@ -20,6 +20,15 @@
 | `DescribeLogHistogram` | 获取指定时间范围内的日志分布直方图数据 |
 | `DescribeIndex` | 获取日志主题的索引配置信息（字段索引、全文索引等） |
 
+#### 继续查看原始日志
+
+首次调用 `SearchLog` 时设置 `IncludePagination: true` 并省略 `Offset`，响应中包含 `Results` 和 `ListOver`。当 `ListOver` 为 false 且有新的游标时可继续查询。请保持时间范围和其他查询参数一致。
+
+- 单主题查询时，将返回的 `Context` 和原来的 `TopicId` 一起传回。
+- 多主题查询时，按 `TopicId` 匹配 `Topics.Infos`，把每个游标填入请求中 `Topics` 数组的对应条目，并检查 `Topics.Errors` 中的部分失败信息。
+
+每次调用获取一页。传入游标后也会返回分页信息。普通检索和 SQL 分析仍返回数组。游标有效期与条数限制见 [CLS 检索分析日志接口](https://cloud.tencent.com/document/product/614/56447)。
+
 ### 指标查询
 | 工具名称 | 描述 |
 | --- | --- |

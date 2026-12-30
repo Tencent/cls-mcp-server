@@ -36,6 +36,8 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         '- SearchLog 支持 SQL 分析（管道符 |），可实现按时间分组统计、多维聚合等复杂分析，功能更强大，优先使用\n' +
         '- DescribeLogHistogram 仅返回时间和计数两个维度，适用于不支持 SQL 分析的日志主题（如低频存储主题）\n\n' +
         '后续操作：\n' +
+        '- 翻页查看原始日志：设置 IncludePagination=true 并省略 Offset。ListOver=true 时停止。单主题续查传回 Context，' +
+        '多主题按 TopicId 将 Topics.Infos 中的游标填入 Topics，检查 Topics.Errors，其他参数保持不变。\n' +
         '- 查看某条日志的上下文：使用返回结果中的 PkgId、PkgLogId、Time 调用 DescribeLogContext 工具\n\n' +
         'CQL（Cloud Query Language）语法说明：\n' +
         '1. 全文检索：直接输入关键词，如 error；多关键词空格分隔默认 OR 关系\n' +
@@ -60,6 +62,8 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
       Topics,
       Sort,
       Limit,
+      IncludePagination,
+      Context,
       Offset,
       SamplingRate,
       Region: regionFromAI,
@@ -71,7 +75,19 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         }
         const clsClient = createClsClient(region);
 
+        const paginated = IncludePagination || Context !== undefined || Topics?.some(topic => topic.Context !== undefined);
+        if (Offset !== undefined && (paginated || Topics !== undefined)) {
+          return formatResponse('Offset 仅适用于单主题偏移量查询，请在游标分页或多主题查询时省略 Offset。', true);
+        }
+        if (Context !== undefined && (!TopicId || Topics !== undefined)) {
+          return formatResponse('Context 仅适用于单主题检索，请指定 TopicId。多主题请使用 Topics 中的 Context。', true);
+        }
+        if (paginated && Topics && (TopicId || Topics.some(topic => !topic.TopicId))) {
+          return formatResponse('多主题分页时请为每个主题指定 TopicId，并省略顶层 TopicId。', true);
+        }
+
         const capiParams: SearchLogRequest = {
+          ...(Context !== undefined && { Context }),
           SyntaxRule: 1,
           UseNewAnalysis: true,
           From,
@@ -89,9 +105,7 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
           ...(Limit !== undefined && {
             Limit,
           }),
-          ...(Offset !== undefined && {
-            Offset,
-          }),
+          ...(!paginated && !Topics && { Offset: Offset ?? 0 }),
           ...(SamplingRate !== undefined && {
             SamplingRate,
           }),
@@ -101,17 +115,25 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         if (response.Analysis) {
           return formatResponse(response.AnalysisRecords);
         }
-        return formatResponse(
-          response.Results?.map((result: any) => ({
-            Time: result.Time,
-            Source: result.Source,
-            FileName: result.FileName,
-            PkgId: result.PkgId,
-            PkgLogId: result.PkgLogId,
-            LogJson: result.LogJson,
-            HostName: result.HostName,
-          })),
-        );
+        const results = response.Results?.map(result => ({
+          ...(paginated && { TopicId: result.TopicId }),
+          Time: result.Time,
+          Source: result.Source,
+          FileName: result.FileName,
+          PkgId: result.PkgId,
+          PkgLogId: result.PkgLogId,
+          LogJson: result.LogJson,
+          HostName: result.HostName,
+        }));
+        if (paginated) {
+          return formatResponse({
+            Results: results ?? [],
+            ListOver: response.ListOver,
+            Context: response.Context,
+            Topics: response.Topics,
+          });
+        }
+        return formatResponse(results);
       } catch (e: any) {
         return formatResponse({ message: String(e), stack: e?.stack, ...e }, true);
       }
