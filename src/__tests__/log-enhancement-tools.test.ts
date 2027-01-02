@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from 'vitest';
 
+const mockSearchLog = vi.fn();
 const mockDescribeIndex = vi.fn();
 const mockDescribeLogHistogram = vi.fn();
 const mockChatCompletions = vi.fn();
@@ -15,7 +16,7 @@ beforeAll(async () => {
         DescribeIndex: mockDescribeIndex,
         DescribeLogHistogram: mockDescribeLogHistogram,
         ChatCompletions: mockChatCompletions,
-        SearchLog: vi.fn(),
+        SearchLog: mockSearchLog,
         DescribeLogContext: vi.fn(),
         DescribeTopics: vi.fn(),
         DescribeLogsets: vi.fn(),
@@ -61,6 +62,132 @@ function parseResult(result: Awaited<ReturnType<Client['callTool']>>) {
   const { text } = (result.content as { text: string }[])[0];
   return JSON.parse(text);
 }
+
+// ==================== SearchLog ====================
+
+describe('SearchLog 原始日志分页', () => {
+  const base = { Region: 'ap-guangzhou', From: 1700000000000, To: 1700000001000, Query: '*', Limit: 2 };
+  let client: Client;
+  let serverTransport: InMemoryTransport;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockSearchLog.mockReset();
+    ({ client, serverTransport } = await createTestClient());
+  });
+
+  afterEach(async () => {
+    await serverTransport.close();
+  });
+
+  it('默认返回日志数组与分页元信息，不传 Offset 时不下发默认值', async () => {
+    mockSearchLog.mockResolvedValue({
+      Results: [
+        {
+          Time: 1,
+          TopicId: 'topic-1',
+          Source: 'src',
+          FileName: 'f',
+          PkgId: 'p',
+          PkgLogId: '0',
+          LogJson: '{}',
+          HostName: 'h',
+        },
+      ],
+      ListOver: false,
+      Context: 'next-cursor',
+    });
+    const result = await client.callTool({ name: 'SearchLog', arguments: { ...base, TopicId: 'topic-1' } });
+    expect(result.isError).toBeFalsy();
+    const parsed = parseResult(result);
+    expect(parsed).toEqual({
+      Results: [
+        {
+          Time: 1,
+          TopicId: 'topic-1',
+          Source: 'src',
+          FileName: 'f',
+          PkgId: 'p',
+          PkgLogId: '0',
+          LogJson: '{}',
+          HostName: 'h',
+        },
+      ],
+      ListOver: false,
+      Context: 'next-cursor',
+    });
+    // 分页元信息需排在结果之前，避免被 MAX_LENGTH 从尾部截断
+    expect(Object.keys(parsed)).toEqual(['ListOver', 'Context', 'Results']);
+    expect(mockSearchLog).toHaveBeenCalledTimes(1);
+    expect(mockSearchLog.mock.calls[0][0]).not.toHaveProperty('Offset');
+  });
+
+  it('单主题续查透传 Context，保留其他参数且不传默认 Offset', async () => {
+    mockSearchLog
+      .mockResolvedValueOnce({ Results: [], ListOver: false, Context: 'a+/= b' })
+      .mockResolvedValueOnce({ Results: [{ Time: 2, TopicId: 'topic-1', LogJson: 'last' }], ListOver: true });
+    const args = { ...base, TopicId: 'topic-1' };
+    const first = parseResult(await client.callTool({ name: 'SearchLog', arguments: args }));
+    expect(first).toEqual({ Results: [], ListOver: false, Context: 'a+/= b' });
+
+    const last = parseResult(
+      await client.callTool({ name: 'SearchLog', arguments: { ...args, Context: first.Context } }),
+    );
+    expect(last).toEqual({ Results: [{ Time: 2, TopicId: 'topic-1', LogJson: 'last' }], ListOver: true });
+    expect(mockSearchLog).toHaveBeenCalledTimes(2);
+    const original = mockSearchLog.mock.calls[0][0];
+    expect(original).not.toHaveProperty('Context');
+    expect(original).not.toHaveProperty('Offset');
+    expect(mockSearchLog.mock.calls[1][0]).toEqual({ ...original, Context: 'a+/= b' });
+  });
+
+  it('多主题查询透传 Topics 游标并返回各主题信息与错误', async () => {
+    const Topics = [
+      { TopicId: 'one', Context: 'next/1' },
+      { TopicId: 'two', Context: 'next/2' },
+    ];
+    const data = {
+      Infos: [{ TopicId: 'two', Context: 'end/2' }],
+      Errors: [{ TopicId: 'one', ErrorCodeStr: 'FailedOperation' }],
+    };
+    mockSearchLog.mockResolvedValue({
+      Results: [{ TopicId: 'two', Time: 2, LogJson: '{}' }],
+      ListOver: false,
+      Topics: data,
+    });
+    const result = parseResult(await client.callTool({ name: 'SearchLog', arguments: { ...base, Topics } }));
+    expect(mockSearchLog.mock.calls[0][0].Topics).toEqual(Topics);
+    expect(mockSearchLog.mock.calls[0][0]).not.toHaveProperty('Offset');
+    expect(result).toEqual({
+      Results: [{ Time: 2, TopicId: 'two', LogJson: '{}' }],
+      ListOver: false,
+      Topics: data,
+    });
+  });
+
+  it('显式 Offset 透传，SQL 分析仍返回结果数组', async () => {
+    mockSearchLog
+      .mockResolvedValueOnce({ Results: [] })
+      .mockResolvedValueOnce({ Analysis: true, AnalysisRecords: ['row'] });
+    const args = { ...base, TopicId: 'one' };
+    await client.callTool({ name: 'SearchLog', arguments: { ...args, Offset: 20 } });
+    expect(mockSearchLog.mock.calls[0][0].Offset).toBe(20);
+
+    const analysis = parseResult(
+      await client.callTool({
+        name: 'SearchLog',
+        arguments: { ...args, Query: '* | SELECT count(*)', TopicId: 'one' },
+      }),
+    );
+    expect(analysis).toEqual(['row']);
+  });
+
+  it('SDK 抛出异常，返回 isError=true', async () => {
+    mockSearchLog.mockRejectedValue(new Error('InvalidParameter'));
+    const result = await client.callTool({ name: 'SearchLog', arguments: { ...base, TopicId: 'one' } });
+    expect(result.isError).toBe(true);
+  });
+});
 
 // ==================== DescribeIndex ====================
 
