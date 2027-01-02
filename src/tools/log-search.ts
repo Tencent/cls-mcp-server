@@ -36,7 +36,14 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         '- SearchLog 支持 SQL 分析（管道符 |），可实现按时间分组统计、多维聚合等复杂分析，功能更强大，优先使用\n' +
         '- DescribeLogHistogram 仅返回时间和计数两个维度，适用于不支持 SQL 分析的日志主题（如低频存储主题）\n\n' +
         '后续操作：\n' +
-        '- 查看某条日志的上下文：使用返回结果中的 PkgId、PkgLogId、Time 调用 DescribeLogContext 工具\n\n' +
+        '- 查看某条日志的上下文：使用返回结果中的 PkgId、PkgLogId、Time 调用 DescribeLogContext 工具\n' +
+        '- 翻页查看原始日志：原始日志查询返回 { Results, ListOver, Context, Topics }，ListOver 为 false 时可继续翻页。' +
+        '单主题将 Context 原样传回；多主题按 TopicId 将 Topics.Infos 中的 Context 填入下一次请求的 Topics 条目，' +
+        '并检查 Topics.Errors 中的部分失败信息；其他查询参数保持不变\n' +
+        '- 统计、聚合、趋势分析请优先使用 SQL 分析（管道符 |），不要通过翻页拉取大量原始日志\n\n' +
+        '上下文提示：\n' +
+        '- 翻页拉取原始日志会占用较多上下文，请谨慎使用，仅在必须查看原始日志时使用\n' +
+        '- 翻页时控制 Limit 大小，ListOver 为 true 时停止\n\n' +
         'CQL（Cloud Query Language）语法说明：\n' +
         '1. 全文检索：直接输入关键词，如 error；多关键词空格分隔默认 OR 关系\n' +
         '2. 键值检索：key:value 格式，如 level:ERROR、status:404\n' +
@@ -58,6 +65,7 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
       Query,
       TopicId,
       Topics,
+      Context,
       Sort,
       Limit,
       Offset,
@@ -83,6 +91,9 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
           ...(Topics !== undefined && {
             Topics,
           }),
+          ...(Context !== undefined && {
+            Context,
+          }),
           ...(Sort !== undefined && {
             Sort,
           }),
@@ -101,17 +112,23 @@ export function registerLogSearchTools(mcpServer: McpServerInstance, createClsCl
         if (response.Analysis) {
           return formatResponse(response.AnalysisRecords);
         }
-        return formatResponse(
-          response.Results?.map((result: any) => ({
-            Time: result.Time,
-            Source: result.Source,
-            FileName: result.FileName,
-            PkgId: result.PkgId,
-            PkgLogId: result.PkgLogId,
-            LogJson: result.LogJson,
-            HostName: result.HostName,
-          })),
-        );
+        return formatResponse({
+          // 分页元信息放在前面，避免结果过大时被 MAX_LENGTH 截断
+          ListOver: response.ListOver,
+          Context: response.Context,
+          Topics: response.Topics,
+          Results:
+            response.Results?.map((result: any) => ({
+              Time: result.Time,
+              TopicId: result.TopicId,
+              Source: result.Source,
+              FileName: result.FileName,
+              PkgId: result.PkgId,
+              PkgLogId: result.PkgLogId,
+              LogJson: result.LogJson,
+              HostName: result.HostName,
+            })) ?? [],
+        });
       } catch (e: any) {
         return formatResponse({ message: String(e), stack: e?.stack, ...e }, true);
       }
